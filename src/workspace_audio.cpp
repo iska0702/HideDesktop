@@ -15,17 +15,22 @@ using Microsoft::WRL::ComPtr;
 namespace {
 using ProcessIds = std::unordered_set<DWORD>;
 
-ProcessIds desktopProcesses(HDESK desktop) {
+ProcessIds desktopProcesses(HDESK desktop, bool visibleOnly = true) {
     ProcessIds processes;
     if (!desktop) return processes;
+    struct Enumeration {
+        ProcessIds& processes;
+        bool visibleOnly;
+    } enumeration{processes, visibleOnly};
     EnumDesktopWindows(desktop, [](HWND window, LPARAM data) -> BOOL {
-        if (IsWindowVisible(window)) {
+        auto& enumeration = *reinterpret_cast<Enumeration*>(data);
+        if (!enumeration.visibleOnly || IsWindowVisible(window)) {
             DWORD pid = 0;
             GetWindowThreadProcessId(window, &pid);
-            if (pid) reinterpret_cast<ProcessIds*>(data)->insert(pid);
+            if (pid) enumeration.processes.insert(pid);
         }
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&processes));
+    }, reinterpret_cast<LPARAM>(&enumeration));
     return processes;
 }
 
@@ -65,7 +70,7 @@ public:
         CloseDesktop(workspace);
         HDESK main = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
         if (!main) return;
-        primary_ = desktopProcesses(main);
+        primary_ = desktopProcesses(main, false);
         CloseDesktop(main);
         parents_ = parentProcesses();
         available_ = true;

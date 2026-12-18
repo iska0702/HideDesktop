@@ -10,6 +10,10 @@ HideDesktop is a C++20 Win32 application for Windows 11 that creates an independ
 - Switch workspaces with Ctrl + Alt + F9, or configure your own shortcut.
 - Return to the primary desktop in an emergency with Ctrl + Alt + F12.
 - Launch EXE applications directly in the secondary workspace.
+- Secondary workspace taskbar on every monitor, with application buttons, a launcher, keyboard language, settings, a clock, and a return-to-primary-desktop control. The taskbar automatically hides behind fullscreen applications.
+- Screenshots of the active monitor in the secondary workspace with Print Screen or Ctrl + Alt + Shift + F11.
+- Read-only OSD integration with RTSS and MSI Afterburner running on the primary desktop.
+- Return an application to the primary desktop from its secondary-workspace taskbar menu by closing and reopening its instance.
 - Run supported browsers independently in both workspaces with a persistent secondary browser profile.
 - Detect a blocked launch when the selected executable is already open on the primary desktop, and offer to close it and retry.
 - Keep application windows and processes running while switching workspaces.
@@ -61,7 +65,27 @@ Alternatively, open the generated solution or the project root in Visual Studio,
 7. To change the shortcut, select the hotkey field, enter a new combination using Ctrl, Alt, or Shift, and select **Save** (`Сохранить`).
 8. Close applications in the secondary workspace before removing it. HideDesktop will notify you if running processes or open windows remain.
 
-Closing the main settings window sends the controller to the system tray. Double-click the tray icon to open settings, or right-click it for the tray menu. Clicking an empty area of the secondary workspace background brings its control panel to the front.
+Closing the main settings window keeps the controller running. Double-click the tray icon to open settings, or right-click it for the tray menu. Use the **Tray icon** (`Значок в трее`) setting to hide the icon. The workspace and hotkeys remain active, and running HideDesktop.exe again opens the existing controller's settings. Clicking an empty area of the secondary workspace background brings its control panel to the front.
+
+### Secondary taskbar and returning applications
+
+The secondary workspace has its own dark taskbar at the bottom of each monitor. It lists application windows on that monitor, restores or minimizes them when clicked, and includes launcher, settings, clock, and primary-desktop controls. Additional windows are available from the overflow menu. The taskbar hides automatically when a foreground application fills its monitor and returns when it leaves fullscreen. The keyboard-language button displays the active layout and offers available languages; supported floating language indicators are suppressed on the secondary desktop.
+
+### Screenshots
+
+Press Print Screen or Ctrl + Alt + Shift + F11, or select **Screenshot** (`Снимок`) on the taskbar. HideDesktop captures the foreground application's monitor, saves a PNG in `Pictures\HideDesktop\Screenshots`, and copies the image to the clipboard. It uses DXGI Desktop Duplication with a GDI fallback. Protected content, exclusive fullscreen modes, and Windows keyboard access restrictions can affect capture and shortcut availability.
+
+### RTSS and hardware monitoring
+
+Start MSI Afterburner and RivaTuner Statistics Server normally on the primary desktop. When the secondary workspace is created, HideDesktop automatically reads published monitoring data from the RTSS `RTSSSharedMemoryV2` and Afterburner `MAHMSharedMemory` interfaces. Other monitoring programs that publish readable OSD text to RTSS, such as HWiNFO, can use the same integration.
+
+The secondary workspace displays a click-through OSD with the available readings. It follows the foreground application's monitor and includes FPS when RTSS provides recent frame statistics for an application in that workspace. If RTSS does not have readable OSD text, it uses the available Afterburner hardware-monitoring values instead. Toggle the display using the **OSD** button in the secondary taskbar.
+
+This implementation reads monitoring data and renders its own plain-text overlay. Exclusive fullscreen applications may obscure it, and native RTSS rendering, complex OverlayEditor graphs, and frame limiting continue to depend on RTSS and its compatibility with the application's Win32 Desktop. If RTSS has no FPS statistics for the foreground fullscreen application, the overlay reports that FPS is unavailable. HideDesktop cannot apply the RTSS frame limiter through the read-only monitoring interface. Use an in-game or graphics-driver FPS limit if RTSS does not detect the game. HideDesktop does not change RTSS settings or inject a DLL.
+
+Right-click an application button and select **Move to primary desktop** (`Перенести на основной стол`). HideDesktop asks for confirmation, requests a normal close for the selected application instance, and reopens it on the primary desktop. Save your work before confirming. HideDesktop reuses known launch arguments, including its separate browser profile, when available. Chromium-based browsers are asked to restore their previous session; restoration of application state depends on the application.
+
+Win32 Desktop objects cannot transfer existing application windows between desks. The move command therefore restarts the application. If normal shutdown remains incomplete, HideDesktop leaves the application running and asks you to close it manually. Applications already transferred to the primary desktop can also be reopened in the secondary workspace using the usual launch control.
 
 When you select **Exit** (`Выход`) from the tray menu, HideDesktop requests a normal close for open windows in the secondary workspace and waits up to five seconds for their application processes to exit. For processes launched by HideDesktop that remain running, you can confirm forced termination. If you decline, the controller remains active so you can save your work and close the applications manually. Applications with windows on the primary desktop keep their processes running after their secondary workspace windows close.
 
@@ -90,11 +114,12 @@ HideDesktop creates a configuration file for the current user at `%LOCALAPPDATA%
 ```json
 {
   "modifiers": 3,
-  "key": 120
+  "key": 120,
+  "showTrayIcon": true
 }
 ```
 
-The `modifiers` field is a Win32 modifier bitmask (Alt = 1, Ctrl = 2, Shift = 4). The `key` field is the decimal virtual-key code (F9 = 120).
+The `modifiers` field is a Win32 modifier bitmask (Alt = 1, Ctrl = 2, Shift = 4). The `key` field is the decimal virtual-key code (F9 = 120). The `showTrayIcon` field controls the notification-area icon.
 
 Use the application interface to edit settings. The configuration is written to a temporary file and then replaced.
 
@@ -109,7 +134,7 @@ Use the application interface to edit settings. The configuration is written to 
 - Applications are started with `CreateProcessW` and `STARTUPINFOW.lpDesktop = WinSta0\HideDesktop.Workspace`.
 - The recovery process monitors the active Desktop and WASAPI audio sessions on all active playback devices. When the secondary workspace is hidden, it mutes associated audio sessions, saves their original mute state, and restores it on return or exit. Shared cross-process sessions, system sounds, and applications with visible windows on the primary desktop are skipped because a shared audio session cannot be controlled separately for each workspace.
 - HideDesktop uses the standard `asInvoker` user context. Standard Windows monitoring tools can see all processes.
-- The secondary Desktop has its own background and control panel. Explorer, the Start menu, the system tray, and certain Windows integrations belong to the primary desktop. Universal apps, single-instance applications, Windows Terminal, and applications that use launch brokers may redirect their windows to the primary desktop or fail to launch.
+- The secondary Desktop has its own background, control panel, and taskbar. The taskbar overlays the bottom of each monitor. Explorer, the native Start menu, the system tray, and certain Windows integrations belong to the primary desktop. Universal apps, single-instance applications, Windows Terminal, and applications that use launch brokers may redirect their windows to the primary desktop or fail to launch.
 - Windows restricts switching while a UAC secure desktop, lock screen, or certain service sessions are active. Elevated processes and protected windows can restrict keyboard-state access.
 - Desktop switching applies to the entire interactive session, so the secondary workspace uses all monitors together.
 - Windows releases a Desktop when all associated handles are closed and threads using it have exited. An application holding its own Desktop reference may keep it alive after the control panel is removed.
@@ -163,6 +188,14 @@ $p.ExitCode
 Get-Content .\HideDesktop-single-instance-test.log
 ```
 
+The workspace UI test creates isolated Win32 Desktops, checks a taskbar for every monitor, lists a test application, and transfers that application between the test desktops. It checks the live RTSS mapping without modifying it and exercises the overlay using private fixture mappings with synthetic FPS and sensor values. If the primary desktop is active, it briefly previews the test workspace, saves a screenshot, and restores the original desktop.
+
+```powershell
+$p = Start-Process .\HideDesktop.exe -ArgumentList "--workspace-ui-self-test" -Wait -PassThru
+$p.ExitCode
+Get-Content .\HideDesktop-workspace-ui-test.log
+```
+
 With Steam running on the primary desktop, the following read-only diagnostic checks that HideDesktop detects the Steam instance and will offer to close it before launching. It does not shut down the Steam client.
 
 ```powershell
@@ -184,6 +217,12 @@ HideDesktop/
     ├── workspace_audio.cpp # WASAPI audio session management
     ├── browser_launch.h
     ├── browser_launch.cpp  # Independent browser profiles
+    ├── workspace_taskbar.h
+    ├── workspace_taskbar.cpp # Secondary taskbar and window controls
+    ├── workspace_overlay.h
+    ├── workspace_overlay.cpp # Read-only RTSS / Afterburner OSD integration
+    ├── workspace_screenshot.h
+    ├── workspace_screenshot.cpp # Monitor capture and PNG encoding
     ├── app.manifest        # PerMonitorV2 DPI, asInvoker, common controls
     └── app.rc              # Application resources
 ```

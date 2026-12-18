@@ -8,6 +8,9 @@
 #include <tlhelp32.h>
 #include "workspace_audio.h"
 #include "browser_launch.h"
+#include "workspace_taskbar.h"
+#include "workspace_overlay.h"
+#include "workspace_screenshot.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,6 +19,7 @@
 #include <fstream>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <string>
 #include <thread>
@@ -31,7 +35,10 @@ constexpr DWORD desktopAccess = DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU |
     DESKTOP_ENUMERATE | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
     DESKTOP_SWITCHDESKTOP | DESKTOP_HOOKCONTROL;
 constexpr UINT trayMessage = WM_APP + 1;
-enum ControlId { CreateSpace = 100, RemoveSpace, SwitchSpace, Launch, Save, HotkeyField, Exit, Show };
+constexpr UINT screenshotMessage = WM_APP + 2;
+constexpr int screenshotHotkeyId = 3;
+constexpr wchar_t settingsEventName[] = L"Local\\HideDesktop.ShowSettings";
+enum ControlId { CreateSpace = 100, RemoveSpace, SwitchSpace, Launch, Save, HotkeyField, Exit, Show, TraySetting };
 constexpr COLORREF bg = RGB(24, 25, 29), surface = RGB(39, 41, 48),
     fg = RGB(239, 242, 249), accent = RGB(108, 166, 250), muted = RGB(166, 175, 191);
 
@@ -45,18 +52,25 @@ struct Panel {
     HWND window = nullptr, status = nullptr, field = nullptr;
     HFONT font = nullptr, title = nullptr;
     int registeredId = 0;
+    bool screenshotRegistered = false;
     bool toggleDown = false;
     Key current{};
+    std::wstring notice;
+    ULONGLONG noticeUntil = 0;
     std::vector<HWND> backgrounds;
+    std::unique_ptr<WorkspaceTaskbars> taskbars;
+    std::unique_ptr<WorkspaceOverlay> overlay;
 };
 HINSTANCE instance;
 HDESK primary, workspace;
 HANDLE recoveryProcess;
 HANDLE audioChanged;
+HANDLE settingsEvent;
 HBRUSH backgroundBrush, surfaceBrush;
 HICON icon;
 UINT taskbarCreated;
 bool selfTest = false;
+bool showTrayIcon = true;
 std::thread worker;
 std::atomic_bool running{}, stopping{}, busy{};
 std::atomic<ULONGLONG> lastSwitch{};
@@ -67,6 +81,14 @@ bool ready{}, pending{}, updated{};
 DWORD startupError{};
 Key configured{}, requested{};
 std::vector<HANDLE> processes;
+struct LaunchRecord {
+    HANDLE process;
+    DWORD pid;
+    std::filesystem::path executable;
+    std::wstring command;
+    bool onPrimary;
+};
+std::vector<LaunchRecord> launchRecords;
 std::filesystem::path configPath;
 
 void alert(HWND owner, const wchar_t* text, DWORD code = 0) {
@@ -137,7 +159,8 @@ bool switchTo(HDESK desktop, HWND owner) {
 bool valid(Key key) {
     constexpr UINT mods = MOD_CONTROL | MOD_SHIFT | MOD_ALT;
     return key.modifiers && !(key.modifiers & ~mods) && key.vk && key.vk <= 255 &&
-        key.vk != VK_F12 && key.vk != VK_SHIFT && key.vk != VK_CONTROL && key.vk != VK_MENU;
+        key.vk != VK_F12 && key.vk != VK_SNAPSHOT && key.vk != VK_SHIFT && key.vk != VK_CONTROL &&
+        key.vk != VK_MENU && !(key.vk == VK_F11 && key.modifiers == (MOD_CONTROL | MOD_ALT | MOD_SHIFT));
 }
 Key loadConfig() {
     PWSTR folder = nullptr;
@@ -146,9 +169,10 @@ Key loadConfig() {
     CoTaskMemFree(folder);
     std::ifstream file(configPath, std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(file)), {});
-    std::regex pattern(R"(^\s*\{\s*"modifiers"\s*:\s*([0-9]{1,3})\s*,\s*"key"\s*:\s*([0-9]{1,3})\s*\}\s*$)");
+    std::regex pattern(R"(^\s*\{\s*"modifiers"\s*:\s*([0-9]{1,3})\s*,\s*"key"\s*:\s*([0-9]{1,3})(?:\s*,\s*"showTrayIcon"\s*:\s*(true|false))?\s*\}\s*$)");
     std::smatch match;
     if (!std::regex_match(text, match, pattern)) return {};
+    if (match[3].matched) showTrayIcon = match[3] == "true";
     Key key{static_cast<UINT>(std::stoul(match[1])), static_cast<UINT>(std::stoul(match[2]))};
     return valid(key) ? key : Key{};
 }
@@ -160,7 +184,8 @@ bool saveConfig(Key key) {
     auto temp = configPath;
     temp += L".tmp";
     std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-    file << "{\n  \"modifiers\": " << key.modifiers << ",\n  \"key\": " << key.vk << "\n}\n";
+    file << "{\n  \"modifiers\": " << key.modifiers << ",\n  \"key\": " << key.vk <<
+        ",\n  \"showTrayIcon\": " << (showTrayIcon ? "true" : "false") << "\n}\n";
     file.close();
     return file && MoveFileExW(temp.c_str(), configPath.c_str(),
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
@@ -183,11 +208,12 @@ bool registerKey(Panel& panel, Key key) {
     panel.current = key;
     return true;
 }
-DWORD startEmergencyMonitor(HDESK desktop, std::jthread& monitor) {
+DWORD startEmergencyMonitor(HDESK desktop, HWND panelWindow, bool screenshotRegistered, std::jthread& monitor) {
     std::promise<DWORD> initialized;
     auto result = initialized.get_future();
     try {
-        monitor = std::jthread([desktop, ready = std::move(initialized)](std::stop_token stop) mutable {
+        monitor = std::jthread([desktop, panelWindow, screenshotRegistered,
+                ready = std::move(initialized)](std::stop_token stop) mutable {
             if (!SetThreadDesktop(desktop)) {
                 ready.set_value(GetLastError());
                 return;
@@ -211,6 +237,7 @@ DWORD startEmergencyMonitor(HDESK desktop, std::jthread& monitor) {
             }
             ready.set_value(ERROR_SUCCESS);
             bool handled = false;
+            bool screenshotHeld = false;
             while (!stop.stop_requested()) {
                 if (WaitForSingleObject(timer, intervalMs * 2) == WAIT_FAILED) Sleep(intervalMs);
                 const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -220,6 +247,12 @@ DWORD startEmergencyMonitor(HDESK desktop, std::jthread& monitor) {
                     std::lock_guard lock(keyboardMutex);
                     handled = returning();
                 }
+                const bool screenshot = (GetAsyncKeyState(VK_SNAPSHOT) & 0x8000) ||
+                    (!screenshotRegistered && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                        (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_F11) & 0x8000));
+                if (screenshot && !screenshotHeld)
+                    PostMessageW(panelWindow, screenshotMessage, 0, 0);
+                screenshotHeld = screenshot;
             }
             CancelWaitableTimer(timer);
             CloseHandle(timer);
@@ -345,11 +378,16 @@ bool hasWindow(const std::vector<ApplicationWindow>& windows, DWORD pid) {
     return std::any_of(windows.begin(), windows.end(),
         [pid](const ApplicationWindow& window) { return window.pid == pid; });
 }
-bool sameExecutable(HANDLE process, const std::filesystem::path& executable) {
+std::filesystem::path processImage(HANDLE process) {
     std::wstring image(32768, L'\0');
     DWORD length = static_cast<DWORD>(image.size());
-    if (!QueryFullProcessImageNameW(process, 0, image.data(), &length)) return false;
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &length)) return {};
     image.resize(length);
+    return image;
+}
+bool sameExecutable(HANDLE process, const std::filesystem::path& executable) {
+    const auto image = processImage(process);
+    if (image.empty()) return false;
     if (!_wcsicmp(image.c_str(), executable.c_str())) return true;
     std::error_code error;
     return std::filesystem::equivalent(image, executable, error);
@@ -530,9 +568,31 @@ bool closeWorkspaceApplications(Panel& panel) {
     return false;
 }
 
-bool closePrimaryInstance(const std::filesystem::path& executable) {
+std::vector<ApplicationWindow> instanceWindows(HDESK desktop,
+        const std::filesystem::path& executable, DWORD onlyPid, DWORD helperPid = 0) {
+    auto windows = executableWindows(desktop, executable, false);
+    if (onlyPid) {
+        std::erase_if(windows, [onlyPid](const ApplicationWindow& window) {
+            return window.instancePid != onlyPid;
+        });
+        if (helperPid && helperPid != onlyPid) {
+            for (auto window : applicationWindows(desktop, false)) {
+                if (window.pid != helperPid) continue;
+                if (std::none_of(windows.begin(), windows.end(), [&](const ApplicationWindow& existing) {
+                        return existing.window == window.window;
+                    })) {
+                    window.instancePid = onlyPid;
+                    windows.push_back(window);
+                }
+            }
+        }
+    }
+    return windows;
+}
+bool closeApplicationInstance(HDESK source, const wchar_t* sourceName,
+        const std::filesystem::path& executable, DWORD onlyPid = 0, DWORD helperPid = 0) {
     ClosingApplications apps;
-    const auto windows = executableWindows(primary, executable, false);
+    const auto windows = instanceWindows(source, executable, onlyPid, helperPid);
     for (const auto& window : windows) {
         if (!apps.contains(window.instancePid)) {
             HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window.instancePid);
@@ -543,15 +603,23 @@ bool closePrimaryInstance(const std::filesystem::path& executable) {
             apps.targets.push_back({process, window.instancePid, false});
         }
     }
+    if (onlyPid && !apps.contains(onlyPid)) {
+        HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, onlyPid);
+        if (!process || !sameExecutable(process, executable)) {
+            if (process) CloseHandle(process);
+            return false;
+        }
+        apps.targets.push_back({process, onlyPid, false});
+    }
     const bool steam = isSteamClient(executable);
     if (steam && !apps.targets.empty()) {
         // Closing Steam's main window only minimizes it to the tray. Ask
         // the client itself to perform its normal shutdown instead.
         std::wstring command = L"\"" + executable.wstring() + L"\" -shutdown";
         const auto directory = executable.parent_path().wstring();
-        wchar_t target[] = L"WinSta0\\Default";
+        std::wstring target = sourceName;
         STARTUPINFOW si{sizeof(si)};
-        si.lpDesktop = target;
+        si.lpDesktop = target.data();
         PROCESS_INFORMATION request{};
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
                 0, nullptr, directory.c_str(), &si, &request)) return false;
@@ -573,10 +641,13 @@ bool closePrimaryInstance(const std::filesystem::path& executable) {
             [](const ClosingApplications::Process& process) {
                 return WaitForSingleObject(process.handle, 0) == WAIT_OBJECT_0;
             });
-        if (exited && executableWindows(primary, executable, false).empty()) return true;
+        if (exited && instanceWindows(source, executable, onlyPid, helperPid).empty()) return true;
         Sleep(100);
     } while (GetTickCount64() < deadline);
     return false;
+}
+bool closePrimaryInstance(const std::filesystem::path& executable, DWORD onlyPid = 0) {
+    return closeApplicationInstance(primary, L"WinSta0\\Default", executable, onlyPid);
 }
 struct LaunchAttempt {
     HANDLE process = nullptr;
@@ -594,6 +665,143 @@ LaunchAttempt startOnWorkspace(const std::filesystem::path& executable, std::wst
         return {nullptr, 0, GetLastError()};
     CloseHandle(pi.hThread);
     return {pi.hProcess, pi.dwProcessId, 0};
+}
+void pruneLaunchRecords() {
+    std::erase_if(launchRecords, [](const LaunchRecord& record) {
+        if (WaitForSingleObject(record.process, 0) == WAIT_TIMEOUT) return false;
+        CloseHandle(record.process);
+        return true;
+    });
+}
+void rememberLaunch(const LaunchAttempt& attempt, const std::filesystem::path& executable,
+        const std::wstring& command, bool onPrimary) {
+    HANDLE copy = nullptr;
+    if (!attempt.process || !DuplicateHandle(GetCurrentProcess(), attempt.process,
+            GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    std::lock_guard lock(processMutex);
+    pruneLaunchRecords();
+    launchRecords.push_back({copy, attempt.pid, executable, command, onPrimary});
+}
+void trackWorkspaceLaunch(const LaunchAttempt& attempt, const std::filesystem::path& executable,
+        const std::wstring& command) {
+    rememberLaunch(attempt, executable, command, false);
+    std::lock_guard lock(processMutex);
+    processes.push_back(attempt.process);
+}
+DWORD movedPrimaryInstance(const std::filesystem::path& executable) {
+    std::lock_guard lock(processMutex);
+    pruneLaunchRecords();
+    for (auto it = launchRecords.rbegin(); it != launchRecords.rend(); ++it) {
+        if (it->onPrimary && sameExecutable(it->process, executable)) return it->pid;
+    }
+    return 0;
+}
+bool isolatedBrowserCommand(const std::wstring& command) {
+    return command.find(L" --user-data-dir=") != std::wstring::npos ||
+        command.find(L" -no-remote -profile ") != std::wstring::npos;
+}
+struct MovePlan {
+    DWORD pid;
+    std::filesystem::path executable;
+    std::wstring command;
+};
+std::optional<MovePlan> selectedApplication(DWORD selectedPid) {
+    HANDLE selected = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, selectedPid);
+    if (!selected) return {};
+    const auto selectedImage = processImage(selected);
+    const bool selectedSteamHelper = steamWebHelper(selected);
+    FILETIME childTime{}, exitTime{}, kernel{}, user{};
+    const bool haveTime = GetProcessTimes(selected, &childTime, &exitTime, &kernel, &user) != FALSE;
+    CloseHandle(selected);
+    if (selectedImage.empty()) return {};
+    DWORD pid = selectedPid;
+    const auto parents = processParents();
+    for (size_t step = 0; step <= parents.size() && pid && pid != GetCurrentProcessId(); ++step) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) break;
+        FILETIME created{};
+        if (pid != selectedPid && (!haveTime || !GetProcessTimes(process, &created, &exitTime, &kernel, &user) ||
+                CompareFileTime(&created, &childTime) > 0)) {
+            CloseHandle(process);
+            break;
+        }
+        const auto image = processImage(process);
+        const bool appropriateRoot = pid == selectedPid || sameExecutable(process, selectedImage) ||
+            (selectedSteamHelper && isSteamClient(image));
+        CloseHandle(process);
+        if (appropriateRoot) {
+            std::lock_guard lock(processMutex);
+            pruneLaunchRecords();
+            for (const auto& record : launchRecords) {
+                if (!record.onPrimary && record.pid == pid)
+                    return MovePlan{record.pid, record.executable, record.command};
+            }
+        }
+        if (selectedSteamHelper && isSteamClient(image))
+            return MovePlan{pid, image, L"\"" + image.wstring() + L"\""};
+        const auto parent = parents.find(pid);
+        if (parent == parents.end() || parent->second == pid) break;
+        if (pid != selectedPid) childTime = created;
+        pid = parent->second;
+    }
+    // Helper executables need a corresponding application launcher.
+    if (selectedSteamHelper) return {};
+    std::wstring command;
+    std::error_code error;
+    const auto profileRoot = configPath.empty() ? std::filesystem::path{} :
+        configPath.parent_path() / L"BrowserProfiles";
+    if (!workspaceLaunchCommand(selectedImage, profileRoot, command, error)) return {};
+    return MovePlan{selectedPid, selectedImage, command};
+}
+bool moveToPrimary(Panel& panel, HWND window, DWORD pid, bool interactive = true) {
+    if (!panel.alternate || !running || stopping || busy.exchange(true)) return false;
+    struct BusyGuard { ~BusyGuard() { busy = false; } } guard;
+    const auto windows = applicationWindows(workspace);
+    if (std::none_of(windows.begin(), windows.end(), [&](const ApplicationWindow& item) {
+            return item.window == window && item.pid == pid;
+        })) return false;
+    const auto plan = selectedApplication(pid);
+    if (!plan) {
+        alert(panel.window, L"Не удалось определить приложение для переноса.");
+        return false;
+    }
+    // A shared process may also own primary-desktop windows. Closing that
+    // process could disturb an application outside the selected workspace.
+    if (!instanceWindows(primary, plan->executable, plan->pid).empty()) {
+        alert(panel.window, L"У этого экземпляра уже есть окна на основном рабочем столе.");
+        return false;
+    }
+    const auto primaryName = nameOf(primary);
+    if (primaryName.empty()) return false;
+    const std::wstring message = L"Перенести «" + plan->executable.filename().wstring() +
+        L"» на основной рабочий стол?\n\n"
+        L"Приложение будет штатно закрыто и открыто заново. "
+        L"Сохраните работу перед подтверждением.";
+    if (interactive && MessageBoxW(panel.window, message.c_str(), L"HideDesktop",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+    if (!closeApplicationInstance(workspace, qualifiedName, plan->executable, plan->pid, pid)) {
+        alert(panel.window, L"Программа ещё работает. Сохраните данные, закройте её "
+            L"и повторите перенос.");
+        return false;
+    }
+    std::wstring command = plan->command;
+    if (command.find(L" --user-data-dir=") != std::wstring::npos)
+        command += L" --restore-last-session";
+    LaunchAttempt moved = startOnWorkspace(plan->executable, command, L"WinSta0\\" + primaryName);
+    if (!moved.process) {
+        // The source has already closed; try to reopen it on its original
+        // desktop so the user still has access to the application.
+        const LaunchAttempt restored = startOnWorkspace(plan->executable, plan->command, qualifiedName);
+        if (restored.process) trackWorkspaceLaunch(restored, plan->executable, plan->command);
+        alert(panel.window, restored.process
+            ? L"Перенос не удался. Приложение повторно запущено во втором пространстве."
+            : L"Не удалось запустить приложение после переноса.", moved.error);
+        return false;
+    }
+    rememberLaunch(moved, plan->executable, plan->command, true);
+    CloseHandle(moved.process);
+    if (interactive) switchTo(primary, panel.window);
+    return true;
 }
 bool workspaceWindowAppeared(const std::filesystem::path& executable, DWORD pid) {
     return (pid && hasWindow(applicationWindows(workspace), pid)) ||
@@ -643,22 +851,30 @@ void launch(Panel& panel) {
         alert(panel.window, L"Не удалось создать отдельный профиль браузера.", static_cast<DWORD>(profileError.value()));
         return;
     }
-    const bool openOnPrimary = !executableWindows(primary, path, false).empty();
+    const DWORD movedPid = movedPrimaryInstance(path);
+    const bool openOnPrimary = movedPid || !executableWindows(primary, path, false).empty();
     const bool blockedSteam = steamBlockedOnPrimary(path);
+    const bool blockedMovedBrowser = movedPid && isolatedBrowserCommand(command);
     // Steam is a known single-instance application, including when its
     // windows are hidden in the tray. Ask before starting another client.
-    LaunchAttempt attempt = blockedSteam ? LaunchAttempt{} : startOnWorkspace(path, command, target);
+    LaunchAttempt attempt = blockedSteam || blockedMovedBrowser ?
+        LaunchAttempt{} : startOnWorkspace(path, command, target);
     bool retry = false;
     if (openOnPrimary && launchDidNotOpenWorkspace(path, attempt)) {
         if (attempt.process) { CloseHandle(attempt.process); attempt = {}; }
-        if (!executableWindows(primary, path, false).empty()) {
+        if (movedPid || !executableWindows(primary, path, false).empty()) {
+            if (!movedPid && isolatedBrowserCommand(command)) {
+                alert(panel.window, L"Профиль второго пространства может быть открыт на основном столе. "
+                    L"Закройте окно этого профиля и повторите запуск.");
+                return;
+            }
             const std::wstring message = L"Приложение «" + path.filename().wstring() +
                 L"» уже открыто на основном рабочем столе.\n\n"
                 L"Закрыть его и повторить запуск во втором пространстве?";
             if (MessageBoxW(panel.window, message.c_str(), L"HideDesktop",
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
             if (panel.alternate && !switchTo(primary, panel.window)) return;
-            if (!closePrimaryInstance(path)) {
+            if (!closePrimaryInstance(path, movedPid)) {
                 if (panel.alternate) switchTo(workspace, panel.window);
                 alert(panel.window, L"Программа ещё работает на основном столе. "
                     L"Сохраните данные и закройте её, затем повторите запуск.");
@@ -679,7 +895,7 @@ void launch(Panel& panel) {
         alert(panel.window, L"После повторного запуска окно приложения не появилось.");
         return;
     }
-    { std::lock_guard lock(processMutex); processes.push_back(attempt.process); }
+    trackWorkspaceLaunch(attempt, path, command);
     if ((!panel.alternate || retry) && ensureRecovery(panel.window)) switchTo(workspace, panel.window);
 }
 
@@ -736,12 +952,17 @@ void buildControls(Panel& panel) {
         SetWindowTheme(panel.field, L"DarkMode_Explorer", nullptr);
         setField(panel, configured);
         button(L"Сохранить", Save, 327, 326, 185);
-        child(panel, L"STATIC", L"Аварийный возврат — Ctrl + Alt + F12   •   Сворачивание в трей",
-            SS_LEFT, 0, 29, 400, 480, 26);
+        button(showTrayIcon ? L"Значок в трее: вкл." : L"Значок в трее: скрыт", TraySetting, 28, 390, 232);
+        button(L"Выход", Exit, 272, 390, 240);
+        child(panel, L"STATIC", L"Аварийный возврат — Ctrl + Alt + F12",
+            SS_LEFT, 0, 29, 450, 480, 26);
+        child(panel, L"STATIC", L"Снимок второго стола — Print Screen или Ctrl + Alt + Shift + F11",
+            SS_LEFT, 0, 29, 478, 480, 28);
     }
 }
 void refresh(Panel& panel) {
-    const wchar_t* text = panel.alternate ? L"Рабочее пространство активно" :
+    const wchar_t* text = !panel.notice.empty() && GetTickCount64() < panel.noticeUntil ?
+        panel.notice.c_str() : panel.alternate ? L"Рабочее пространство активно" :
         running ? L"●  Пространство готово" : L"○  Пространство не создано";
     wchar_t previous[128]{};
     GetWindowTextW(panel.status, previous, 128);
@@ -750,6 +971,17 @@ void refresh(Panel& panel) {
         EnableWindow(GetDlgItem(panel.window, CreateSpace), !running);
         for (int id : {RemoveSpace, SwitchSpace, Launch}) EnableWindow(GetDlgItem(panel.window, id), running);
     }
+}
+void captureScreenshot(Panel& panel) {
+    if (!panel.alternate || !running || stopping) return;
+    std::filesystem::path saved;
+    bool success = false;
+    try { success = saveWorkspaceScreenshot(desktopName, panel.window, saved); }
+    catch (const std::exception&) { success = false; }
+    panel.notice = success ? L"Снимок сохранён: " + saved.filename().wstring() :
+        L"Не удалось сделать снимок экрана.";
+    panel.noticeUntil = GetTickCount64() + 5000;
+    refresh(panel);
 }
 BOOL CALLBACK monitorProc(HMONITOR, HDC, LPRECT rect, LPARAM data) {
     auto& panel = *reinterpret_cast<Panel*>(data);
@@ -777,6 +1009,23 @@ bool tray(Panel& panel, bool add) {
     data.hIcon = icon;
     wcscpy_s(data.szTip, L"HideDesktop");
     return Shell_NotifyIconW(add ? NIM_ADD : NIM_DELETE, &data) != FALSE;
+}
+void toggleTray(Panel& panel) {
+    if (panel.alternate || !settingsEvent) return;
+    if (showTrayIcon) {
+        tray(panel, false);
+        showTrayIcon = false;
+    } else {
+        if (!tray(panel, true)) {
+            alert(panel.window, L"Не удалось показать значок в трее.");
+            return;
+        }
+        showTrayIcon = true;
+    }
+    HWND button = GetDlgItem(panel.window, TraySetting);
+    SetWindowTextW(button, showTrayIcon ? L"Значок в трее: вкл." : L"Значок в трее: скрыт");
+    InvalidateRect(button, nullptr, TRUE);
+    if (!saveConfig(configured)) alert(panel.window, L"Не удалось сохранить настройку трея.");
 }
 void trayMenu(Panel& panel) {
     HMENU menu = CreatePopupMenu();
@@ -846,6 +1095,11 @@ void tick(Panel& panel) {
         workspace = nullptr;
     } else if (running && recoveryProcess &&
         WaitForSingleObject(recoveryProcess, 0) == WAIT_OBJECT_0) returning();
+    if (!panel.alternate && settingsEvent && WaitForSingleObject(settingsEvent, 0) == WAIT_OBJECT_0) {
+        returning();
+        ShowWindow(panel.window, SW_RESTORE);
+        SetForegroundWindow(panel.window);
+    }
     refresh(panel);
 }
 LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
@@ -856,14 +1110,19 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     }
     auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (!panel) return DefWindowProcW(window, message, wp, lp);
-    if (message == taskbarCreated && !panel->alternate) { tray(*panel, true); return 0; }
+    if (message == taskbarCreated && !panel->alternate) {
+        if (showTrayIcon) tray(*panel, true);
+        return 0;
+    }
     switch (message) {
     case WM_CREATE:
         buildControls(*panel);
         return SetTimer(window, 1, 50, nullptr) ? 0 : -1;
     case WM_TIMER: tick(*panel); return 0;
+    case screenshotMessage: captureScreenshot(*panel); return 0;
     case WM_HOTKEY:
-        if (panel->registeredId && static_cast<int>(wp) == panel->registeredId) keyboardToggle(*panel);
+        if (panel->alternate && wp == screenshotHotkeyId) captureScreenshot(*panel);
+        else if (panel->registeredId && static_cast<int>(wp) == panel->registeredId) keyboardToggle(*panel);
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -872,6 +1131,7 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case SwitchSpace: toggle(*panel); break;
         case Launch: launch(*panel); break;
         case Save: applyKey(*panel); break;
+        case TraySetting: toggleTray(*panel); break;
         case Show: ShowWindow(window, SW_RESTORE); SetForegroundWindow(window); break;
         case Exit:
             if (closeWorkspaceApplications(*panel)) DestroyWindow(window);
@@ -884,7 +1144,12 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_QUERYENDSESSION: returning(); return TRUE;
     case WM_ENDSESSION: if (wp) { returning(); DestroyWindow(window); } return 0;
-    case WM_DISPLAYCHANGE: if (panel->alternate) backgrounds(*panel); return 0;
+    case WM_DISPLAYCHANGE:
+        if (panel->alternate) {
+            backgrounds(*panel);
+            if (panel->taskbars) panel->taskbars->rebuild();
+        }
+        return 0;
     case WM_DPICHANGED: {
         auto rect = reinterpret_cast<RECT*>(lp);
         SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left,
@@ -937,7 +1202,10 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(window, 1);
         if (panel->registeredId) UnregisterHotKey(window, panel->registeredId);
+        if (panel->screenshotRegistered) UnregisterHotKey(window, screenshotHotkeyId);
         if (!panel->alternate) tray(*panel, false);
+        panel->taskbars.reset();
+        panel->overlay.reset();
         for (HWND background : panel->backgrounds) DestroyWindow(background);
         panel->backgrounds.clear();
         DeleteObject(panel->font); DeleteObject(panel->title);
@@ -968,7 +1236,7 @@ HWND makePanel(Panel& panel) {
     const DWORD extendedStyle = WS_EX_TOOLWINDOW;
     UINT dpi = GetDpiForSystem();
     RECT rect{0, 0, MulDiv(540, static_cast<int>(dpi), 96),
-        MulDiv(panel.alternate ? 268 : 450, static_cast<int>(dpi), 96)};
+        MulDiv(panel.alternate ? 268 : 528, static_cast<int>(dpi), 96)};
     AdjustWindowRectExForDpi(&rect, style, FALSE, extendedStyle, dpi);
     HWND window = CreateWindowExW(extendedStyle, panelClass, L"HideDesktop", style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, &panel);
@@ -1003,8 +1271,34 @@ void workspaceThread(Key key) {
         if (!makePanel(panel)) error = GetLastError();
         else if (!registerKey(panel, key)) error = GetLastError();
         else {
-            error = startEmergencyMonitor(desktop, emergency);
-            if (!error) ShowWindow(panel.window, SW_SHOW);
+            panel.screenshotRegistered = RegisterHotKey(panel.window, screenshotHotkeyId,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11) != FALSE;
+            error = startEmergencyMonitor(desktop, panel.window, panel.screenshotRegistered, emergency);
+            if (!error) {
+                panel.overlay = std::make_unique<WorkspaceOverlay>(instance);
+                panel.taskbars = std::make_unique<WorkspaceTaskbars>(instance,
+                    [&panel] {
+                        if (IsWindow(panel.window)) {
+                            ShowWindow(panel.window, SW_RESTORE);
+                            SetForegroundWindow(panel.window);
+                            launch(panel);
+                        }
+                    },
+                    [&panel] {
+                        if (IsWindow(panel.window)) {
+                            ShowWindow(panel.window, SW_RESTORE);
+                            SetForegroundWindow(panel.window);
+                        }
+                    },
+                    [&panel] { if (IsWindow(panel.window)) switchTo(primary, panel.window); },
+                    [&panel] { if (panel.overlay) panel.overlay->toggle(); },
+                    [&panel] { captureScreenshot(panel); },
+                    [&panel](HWND window, DWORD pid) {
+                        if (IsWindow(panel.window)) moveToPrimary(panel, window, pid);
+                    });
+                panel.taskbars->rebuild();
+                ShowWindow(panel.window, SW_SHOW);
+            }
         }
     }
     {
@@ -1093,7 +1387,7 @@ bool updateWorker(Key key) {
 void applyKey(Panel& panel) {
     Key key = getField(panel), old = configured;
     if (!valid(key)) {
-        alert(panel.window, L"Choose a combination with Ctrl, Alt or Shift. F12 is reserved.");
+        alert(panel.window, L"Choose a combination with Ctrl, Alt or Shift. The emergency and screenshot shortcuts are reserved.");
         setField(panel, old);
         return;
     }
@@ -1496,11 +1790,301 @@ int testSteamDetection(const std::filesystem::path& executable) {
     if (primary) CloseDesktop(primary);
     return prompt ? 0 : 2;
 }
+bool captureTestDesktop(const wchar_t* filename) {
+    MONITORINFO monitor{sizeof(monitor)};
+    POINT origin{};
+    if (!GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
+    const int width = monitor.rcMonitor.right - monitor.rcMonitor.left;
+    const int height = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC memory = CreateCompatibleDC(screen);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* pixels = nullptr;
+    HBITMAP bitmap = memory ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+    bool success = false;
+    if (bitmap && pixels) {
+        auto oldBitmap = SelectObject(memory, bitmap);
+        if (BitBlt(memory, 0, 0, width, height, screen, monitor.rcMonitor.left,
+                monitor.rcMonitor.top, SRCCOPY | CAPTUREBLT)) {
+            const DWORD bytes = static_cast<DWORD>(width * height * 4);
+            BITMAPFILEHEADER header{};
+            header.bfType = 0x4d42;
+            header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
+            header.bfSize = header.bfOffBits + bytes;
+            std::ofstream file(std::filesystem::path(filename), std::ios::binary);
+            file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            file.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+            file.write(static_cast<const char*>(pixels), bytes);
+            success = !!file;
+        }
+        SelectObject(memory, oldBitmap);
+        DeleteObject(bitmap);
+    }
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return success;
+}
+LRESULT CALLBACK screenshotProbeProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCCREATE) {
+        SetWindowLongPtrW(window, GWLP_USERDATA,
+            reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+    }
+    if (message == screenshotMessage || (message == WM_HOTKEY && wp == screenshotHotkeyId)) {
+        auto count = reinterpret_cast<int*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (count) ++*count;
+        return 0;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
+bool testScreenshotShortcut() {
+    INPUT keys[4]{};
+    const WORD codes[] = {VK_CONTROL, VK_MENU, VK_SHIFT, VK_F11};
+    for (size_t i = 0; i < 4; ++i) {
+        keys[i].type = INPUT_KEYBOARD;
+        keys[i].ki.wVk = codes[i];
+    }
+    const UINT pressed = SendInput(4, keys, sizeof(INPUT));
+    Sleep(60);
+    for (size_t i = 0; i < 4; ++i) {
+        keys[i].ki.wVk = codes[3 - i];
+        keys[i].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
+    const UINT released = SendInput(4, keys, sizeof(INPUT));
+    return pressed == 4 && released == 4;
+}
+int testWorkspaceUi(HINSTANCE module) {
+    instance = module;
+    selfTest = true;
+    std::ofstream log("HideDesktop-workspace-ui-test.log", std::ios::trunc);
+    const auto suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring primaryName = L"HideDesktop.UiTest.Primary." + suffix;
+    const std::wstring workspaceName = L"HideDesktop.UiTest.Workspace." + suffix;
+    const std::wstring qualified = L"WinSta0\\" + workspaceName;
+    desktopName = workspaceName.c_str();
+    qualifiedName = qualified.c_str();
+    std::thread creator([&] {
+        primary = CreateDesktopW(primaryName.c_str(), nullptr, nullptr, 0, desktopAccess, nullptr);
+        workspace = CreateDesktopW(workspaceName.c_str(), nullptr, nullptr, 0, desktopAccess, nullptr);
+    });
+    creator.join();
+    if (!primary || !workspace) {
+        log << "Could not create test desktops.\n";
+        if (primary) CloseDesktop(primary);
+        if (workspace) CloseDesktop(workspace);
+        return 2;
+    }
+    bool passed = false;
+    running = true;
+    std::thread test([&] {
+        if (!SetThreadDesktop(workspace)) return;
+        Panel panel{};
+        panel.alternate = true;
+        // Reuse the real taskbar on a private Desktop without touching the
+        // user's running controller or applications.
+        bool moved = false;
+        panel.taskbars = std::make_unique<WorkspaceTaskbars>(instance, [] {}, [] {}, [] {}, [] {}, [] {},
+            [&](HWND window, DWORD pid) { moved = moveToPrimary(panel, window, pid, false); });
+        panel.taskbars->rebuild();
+        std::wstring path(32768, L'\0');
+        path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+        const std::filesystem::path executable(path);
+        const std::wstring command = L"\"" + path + L"\" --single-instance-probe Local\\HideDesktop.UiTest." + suffix;
+        const LaunchAttempt app = startOnWorkspace(executable, command, qualified);
+        if (!app.process) return;
+        trackWorkspaceLaunch(app, executable, command);
+        auto pump = [] {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+        HWND appWindow = nullptr;
+        for (int i = 0; i < 40 && !appWindow; ++i) {
+            for (const auto& window : applicationWindows(workspace))
+                if (window.pid == app.pid) { appWindow = window.window; break; }
+            pump();
+            Sleep(100);
+        }
+        panel.taskbars->rebuild();
+        pump();
+        size_t monitorCount = 0;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT, LPARAM value) -> BOOL {
+            ++*reinterpret_cast<size_t*>(value);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&monitorCount));
+        const auto bars = panel.taskbars->visibleBars();
+        auto findListedWindow = [&] {
+            for (const auto& window : applicationWindows(workspace)) {
+                if (window.pid == app.pid && panel.taskbars->listsWindow(window.window)) {
+                    appWindow = window.window;
+                    return true;
+                }
+            }
+            return false;
+        };
+        bool listed = findListedWindow();
+        log << "Monitors: " << monitorCount << "\n"
+            << "Visible taskbars: " << bars << "\n";
+        log.flush();
+        bool visualTestRun = false, fullscreenHidden = false, fullscreenRestored = false;
+        bool screenshotSaved = false, screenshotShortcut = false,
+            languageShown = false, languageOverlayHidden = false;
+        const bool overlay = appWindow && testWorkspaceOverlay(instance, app.pid, log, [&] {
+            pump();
+            // Only preview on the standard desktop, with an independent
+            // recovery process ready to return us if anything goes wrong.
+            HDESK original = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
+            if (!original) return;
+            bool captured = false;
+            if (!_wcsicmp(nameOf(original).c_str(), L"Default") && ensureRecovery(nullptr) &&
+                SwitchDesktop(workspace)) {
+                visualTestRun = true;
+                struct Restore {
+                    HDESK original;
+                    ~Restore() { SwitchDesktop(original); }
+                } restore{original};
+                for (int i = 0; i < 8; ++i) {
+                    pump();
+                    Sleep(50);
+                }
+                listed = findListedWindow() || listed;
+                if (!_wcsicmp(inputName().c_str(), workspaceName.c_str()))
+                    captured = captureTestDesktop(L"HideDesktop-workspace-test.bmp");
+                languageShown = !panel.taskbars->inputLanguage().empty() &&
+                    panel.taskbars->inputLanguage() != L"—";
+                const LONG_PTR style = GetWindowLongPtrW(appWindow, GWL_STYLE);
+                RECT prior{};
+                MONITORINFO monitor{sizeof(monitor)};
+                if (GetWindowRect(appWindow, &prior) &&
+                    GetMonitorInfoW(MonitorFromWindow(appWindow, MONITOR_DEFAULTTOPRIMARY), &monitor)) {
+                    SetWindowLongPtrW(appWindow, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+                    SetWindowPos(appWindow, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
+                        monitor.rcMonitor.right - monitor.rcMonitor.left,
+                        monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                    SetForegroundWindow(appWindow);
+                    for (int i = 0; i < 12; ++i) { pump(); Sleep(50); }
+                    fullscreenHidden = panel.taskbars->visibleBars() + 1 == bars;
+                    languageOverlayHidden = panel.taskbars->visibleLanguageOverlays() == 0;
+                    std::filesystem::path screenshot;
+                    screenshotSaved = saveWorkspaceScreenshot(workspaceName.c_str(), appWindow,
+                        screenshot, std::filesystem::current_path() / L"Screenshots-Test", false);
+                    int requests = 0;
+                    WNDCLASSW probeClass{};
+                    probeClass.hInstance = module;
+                    probeClass.lpszClassName = L"HideDesktop.ScreenshotProbe";
+                    probeClass.lpfnWndProc = screenshotProbeProc;
+                    RegisterClassW(&probeClass);
+                    HWND receiver = CreateWindowExW(0, probeClass.lpszClassName, nullptr, 0,
+                        0, 0, 0, 0, HWND_MESSAGE, nullptr, module, &requests);
+                    std::jthread keyboard;
+                    const bool registered = receiver && RegisterHotKey(receiver, screenshotHotkeyId,
+                        MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11) != FALSE;
+                    if (receiver && startEmergencyMonitor(workspace, receiver, registered, keyboard) == ERROR_SUCCESS) {
+                        const bool sent = testScreenshotShortcut();
+                        for (int i = 0; i < 8 && !requests; ++i) { pump(); Sleep(50); }
+                        const bool keyboardReceived = sent && requests == 1;
+                        log << "Screenshot shortcut registered: " << registered << "\n"
+                            << "Screenshot test input sent: " << sent << "\n"
+                            << "Screenshot keyboard shortcut received: " << keyboardReceived << "\n";
+                        if (!sent) {
+                            // SendInput may be denied on the test desktop. Verify
+                            // routing for the selected registration or polling path.
+                            requests = 0;
+                            PostMessageW(receiver, registered ? WM_HOTKEY : screenshotMessage,
+                                registered ? screenshotHotkeyId : 0, 0);
+                            pump();
+                            screenshotShortcut = requests == 1;
+                        } else screenshotShortcut = keyboardReceived;
+                    }
+                    if (keyboard.joinable()) { keyboard.request_stop(); keyboard.join(); }
+                    if (registered) UnregisterHotKey(receiver, screenshotHotkeyId);
+                    if (receiver) DestroyWindow(receiver);
+                    SetWindowLongPtrW(appWindow, GWL_STYLE, style);
+                    SetWindowPos(appWindow, HWND_TOP, prior.left, prior.top,
+                        prior.right - prior.left, prior.bottom - prior.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                    for (int i = 0; i < 12; ++i) { pump(); Sleep(50); }
+                    fullscreenRestored = panel.taskbars->visibleBars() == bars;
+                }
+            }
+            const bool restored = !_wcsicmp(inputName().c_str(), nameOf(original).c_str());
+            CloseDesktop(original);
+            log << "Visual preview captured: " << captured << "\n"
+                << "Original desktop restored: " << restored << "\n";
+            log.flush();
+        });
+        listed = findListedWindow() || listed;
+        log << "Test application listed: " << listed << "\n";
+        const bool moveRequested = listed && panel.taskbars->requestMove(appWindow);
+        bool targetWindow = false;
+        if (moveRequested && moved) {
+            for (int i = 0; i < 50; ++i) {
+                if (!executableWindows(primary, executable).empty()) {
+                    targetWindow = true;
+                    break;
+                }
+                Sleep(100);
+            }
+        }
+        const bool sourceClosed = WaitForSingleObject(app.process, 0) == WAIT_OBJECT_0 &&
+            executableWindows(workspace, executable).empty();
+        log << "Taskbar move action invoked: " << moveRequested << "\n"
+            << "Original application stopped: " << sourceClosed << "\n"
+            << "Application reopened on target desktop: " << targetWindow << "\n";
+        log << "Fullscreen test ran: " << visualTestRun << "\n"
+            << "Taskbar hides in fullscreen: " << fullscreenHidden << "\n"
+            << "Taskbar restores after fullscreen: " << fullscreenRestored << "\n"
+            << "Screenshot saved in fullscreen test: " << screenshotSaved << "\n"
+            << "Screenshot shortcut message routing: " << screenshotShortcut << "\n"
+            << "Keyboard language indicator displayed: " << languageShown << "\n"
+            << "Floating language overlays hidden: " << languageOverlayHidden << "\n";
+        passed = monitorCount && bars == monitorCount && listed && overlay && moved &&
+            sourceClosed && targetWindow && (!visualTestRun ||
+                (fullscreenHidden && fullscreenRestored && screenshotSaved && screenshotShortcut &&
+                    languageShown && languageOverlayHidden));
+        // Only close the test probe processes. Other user desktops have
+        // different handles and are never enumerated for cleanup.
+        for (HDESK desktop : {primary, workspace})
+            for (const auto& window : executableWindows(desktop, executable))
+                PostMessageW(window.window, WM_CLOSE, 0, 0);
+        panel.taskbars.reset();
+    });
+    test.join();
+    running = false;
+    for (HANDLE process : processes) {
+        if (WaitForSingleObject(process, 2000) == WAIT_TIMEOUT)
+            TerminateProcess(process, ERROR_CANCELLED);
+        CloseHandle(process);
+    }
+    for (const auto& record : launchRecords) {
+        if (WaitForSingleObject(record.process, 2000) == WAIT_TIMEOUT)
+            TerminateProcess(record.process, ERROR_CANCELLED);
+        CloseHandle(record.process);
+    }
+    CloseDesktop(workspace);
+    CloseDesktop(primary);
+    if (audioChanged) CloseHandle(audioChanged);
+    if (recoveryProcess) CloseHandle(recoveryProcess);
+    log << "Result: " << (passed ? 0 : 2) << "\n";
+    return passed ? 0 : 2;
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (args && argc == 2 && wcscmp(args[1], L"--workspace-ui-self-test") == 0) {
+        LocalFree(args);
+        return testWorkspaceUi(module);
+    }
     if (args && argc == 3 && wcscmp(args[1], L"--steam-detection-test") == 0) {
         const auto executable = std::filesystem::path(args[2]);
         LocalFree(args);
@@ -1552,7 +2136,24 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     }
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\HideDesktop.Controller");
     if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) {
+        const bool existing = singleton != nullptr;
         if (singleton) CloseHandle(singleton);
+        if (existing && !selfTest) {
+            HANDLE event = nullptr;
+            for (int attempt = 0; attempt < 10 && !event; ++attempt) {
+                event = OpenEventW(EVENT_MODIFY_STATE, FALSE, settingsEventName);
+                if (!event) Sleep(100);
+            }
+            if (event) {
+                HWND controller = FindWindowW(panelClass, L"HideDesktop");
+                DWORD pid = 0;
+                if (controller) GetWindowThreadProcessId(controller, &pid);
+                if (pid) AllowSetForegroundWindow(pid);
+                SetEvent(event);
+                CloseHandle(event);
+                return 0;
+            }
+        }
         alert(nullptr, L"HideDesktop is already running or its instance lock is unavailable.");
         return 1;
     }
@@ -1582,7 +2183,9 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     cls.lpszClassName = backgroundClass;
     RegisterClassExW(&cls);
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    settingsEvent = CreateEventW(nullptr, FALSE, FALSE, settingsEventName);
     configured = selfTest ? Key{} : loadConfig();
+    if (!settingsEvent) showTrayIcon = true;
     std::error_code configError;
     if (!selfTest && !configPath.empty() && !std::filesystem::exists(configPath, configError))
         saveConfig(configured);
@@ -1631,8 +2234,8 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
             log << "Result: " << result << "\n";
             if (IsWindow(window)) DestroyWindow(window);
         } else {
-            const bool trayAvailable = tray(main, true);
-            if (!trayAvailable || !registered) ShowWindow(window, SW_SHOW);
+            const bool trayAvailable = !showTrayIcon || tray(main, true);
+            if (!showTrayIcon || !trayAvailable || !registered) ShowWindow(window, SW_SHOW);
             loop(window);
         }
     } else alert(nullptr, L"Could not create the controller window.", GetLastError());
@@ -1641,8 +2244,10 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     if (worker.joinable()) worker.join();
     if (workspace) CloseDesktop(workspace);
     for (HANDLE process : processes) CloseHandle(process);
+    for (const auto& record : launchRecords) CloseHandle(record.process);
     if (recoveryProcess) CloseHandle(recoveryProcess);
     if (audioChanged) CloseHandle(audioChanged);
+    if (settingsEvent) CloseHandle(settingsEvent);
     CloseDesktop(primary);
     CloseHandle(singleton);
     DestroyIcon(icon);

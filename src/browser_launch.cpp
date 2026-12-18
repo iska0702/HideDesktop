@@ -57,7 +57,7 @@ bool workspaceLaunchCommand(const std::filesystem::path& executable,
         command += L" -no-remote -profile \"" + profile.wstring() + L"\"";
     } else {
         command += L" --user-data-dir=\"" + profile.wstring() +
-            L"\" --new-window --no-first-run --no-default-browser-check";
+            L"\" --new-window --no-first-run --no-default-browser-check --disable-background-mode";
     }
     return true;
 }
