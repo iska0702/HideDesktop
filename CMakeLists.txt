@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(HideDesktop VERSION 1.0 LANGUAGES CXX RC)
-add_executable(HideDesktop WIN32 src/main.cpp src/workspace_audio.cpp src/app.rc)
+project(HideDesktop VERSION 1.2.0 LANGUAGES CXX RC)
+add_executable(HideDesktop WIN32 src/main.cpp src/workspace_audio.cpp src/browser_launch.cpp src/app.rc)
 target_compile_features(HideDesktop PRIVATE cxx_std_20)
 set_target_properties(HideDesktop PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_definitions(HideDesktop PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

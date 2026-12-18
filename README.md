@@ -10,6 +10,8 @@ HideDesktop is a C++20 Win32 application for Windows 11 that creates an independ
 - Switch workspaces with Ctrl + Alt + F9, or configure your own shortcut.
 - Return to the primary desktop in an emergency with Ctrl + Alt + F12.
 - Launch EXE applications directly in the secondary workspace.
+- Run supported browsers independently in both workspaces with a persistent secondary browser profile.
+- Detect a blocked launch when the selected executable is already open on the primary desktop, and offer to close it and retry.
 - Keep application windows and processes running while switching workspaces.
 - Automatically mute audio from the hidden secondary workspace and restore it on return.
 - Switch all monitors in the current session, with a separate background window on each monitor.
@@ -64,6 +66,22 @@ Closing the main settings window sends the controller to the system tray. Double
 When you select **Exit** (`Выход`) from the tray menu, HideDesktop requests a normal close for open windows in the secondary workspace and waits up to five seconds for their application processes to exit. For processes launched by HideDesktop that remain running, you can confirm forced termination. If you decline, the controller remains active so you can save your work and close the applications manually. Applications with windows on the primary desktop keep their processes running after their secondary workspace windows close.
 
 The main and secondary panels use the Win32 tool-window style. During normal background operation, HideDesktop is visible as a Windows process. Windows determines Task Manager process categories.
+
+### Running browsers in both workspaces
+
+Chrome and other supported Chromium browsers (Edge, Brave, Vivaldi, Chromium, and Opera when launching `opera.exe`) use a separate user data directory when launched through HideDesktop. Firefox uses an independent profile with `-no-remote`.
+
+Launch the browser normally on the primary desktop and use **Launch application** in the secondary workspace to select the same browser EXE. The two instances can run at the same time. The secondary profile is stored under `%LOCALAPPDATA%\HideDesktop\BrowserProfiles` and reused on subsequent launches. Browser settings, bookmarks, and sign-ins are independent, and each installed browser executable has its own secondary profile.
+
+Enterprise policies that override the browser's user data directory and other single-instance applications can still restrict parallel launches.
+
+### Single-instance applications
+
+If HideDesktop starts an application but its window fails to appear in the secondary workspace and the same executable is already running on the primary desktop, it offers to close the primary instance and retry. Detection includes windows hidden in the system tray. Declining the prompt leaves the original application open.
+
+After confirmation, HideDesktop requests a normal window close and waits for the original process to exit. You can respond to any save prompts on the primary desktop. If the application remains running, HideDesktop asks you to close it manually and retry. Applications that start successfully in both workspaces, including browsers using independent profiles, require no confirmation.
+
+Steam has dedicated support because its main window can be hidden and its interface can belong to Steam WebHelper processes. When Steam is already running on the primary desktop, HideDesktop asks before launching another client and, after confirmation, uses Steam's `-shutdown` command and waits for it to exit before reopening it in the secondary workspace.
 
 ## Configuration
 
@@ -129,6 +147,30 @@ $p.ExitCode
 Get-Content .\HideDesktop-audio-test.log
 ```
 
+The browser isolation test launches two instances of an installed browser in two temporary Win32 Desktops using separate test profiles. It checks both instances concurrently without switching the user's visible desktop or changing existing browser profiles.
+
+```powershell
+$p = Start-Process .\HideDesktop.exe -ArgumentList '--browser-self-test "C:\Program Files\Google\Chrome\Application\chrome.exe"' -Wait -PassThru
+$p.ExitCode
+Get-Content .\HideDesktop-browser-test.log
+```
+
+The single-instance test uses an isolated test application to verify that a blocked second launch is detected, the original process remains running before confirmation, and the application can be reopened in the secondary workspace after a normal close.
+
+```powershell
+$p = Start-Process .\HideDesktop.exe -ArgumentList "--single-instance-self-test" -Wait -PassThru
+$p.ExitCode
+Get-Content .\HideDesktop-single-instance-test.log
+```
+
+With Steam running on the primary desktop, the following read-only diagnostic checks that HideDesktop detects the Steam instance and will offer to close it before launching. It does not shut down the Steam client.
+
+```powershell
+$p = Start-Process .\HideDesktop.exe -ArgumentList '--steam-detection-test "C:\Program Files (x86)\Steam\Steam.exe"' -Wait -PassThru
+$p.ExitCode
+Get-Content .\HideDesktop-steam-test.log
+```
+
 ## Project structure
 
 ```text
@@ -140,6 +182,8 @@ HideDesktop/
     ├── main.cpp            # UI, controller, Desktop thread, recovery
     ├── workspace_audio.h
     ├── workspace_audio.cpp # WASAPI audio session management
+    ├── browser_launch.h
+    ├── browser_launch.cpp  # Independent browser profiles
     ├── app.manifest        # PerMonitorV2 DPI, asInvoker, common controls
     └── app.rc              # Application resources
 ```

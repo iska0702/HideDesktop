@@ -5,7 +5,9 @@
 #include <shlobj.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <tlhelp32.h>
 #include "workspace_audio.h"
+#include "browser_launch.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,6 +19,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -319,22 +322,98 @@ bool hasApplications() {
 struct ApplicationWindow {
     HWND window;
     DWORD pid;
+    DWORD instancePid = 0;
 };
-std::vector<ApplicationWindow> applicationWindows(HDESK desktop) {
+std::vector<ApplicationWindow> applicationWindows(HDESK desktop, bool visibleOnly = true) {
     std::vector<ApplicationWindow> windows;
     if (!desktop) return windows;
+    struct Enumeration {
+        std::vector<ApplicationWindow>& windows;
+        bool visibleOnly;
+    } enumeration{windows, visibleOnly};
     EnumDesktopWindows(desktop, [](HWND window, LPARAM data) -> BOOL {
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
-        if (pid && pid != GetCurrentProcessId() && IsWindowVisible(window))
-            reinterpret_cast<std::vector<ApplicationWindow>*>(data)->push_back({window, pid});
+        auto& enumeration = *reinterpret_cast<Enumeration*>(data);
+        if (pid && pid != GetCurrentProcessId() && (!enumeration.visibleOnly || IsWindowVisible(window)))
+            enumeration.windows.push_back({window, pid});
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&windows));
+    }, reinterpret_cast<LPARAM>(&enumeration));
     return windows;
 }
 bool hasWindow(const std::vector<ApplicationWindow>& windows, DWORD pid) {
     return std::any_of(windows.begin(), windows.end(),
         [pid](const ApplicationWindow& window) { return window.pid == pid; });
+}
+bool sameExecutable(HANDLE process, const std::filesystem::path& executable) {
+    std::wstring image(32768, L'\0');
+    DWORD length = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &length)) return false;
+    image.resize(length);
+    if (!_wcsicmp(image.c_str(), executable.c_str())) return true;
+    std::error_code error;
+    return std::filesystem::equivalent(image, executable, error);
+}
+bool isSteamClient(const std::filesystem::path& executable) {
+    return _wcsicmp(executable.filename().c_str(), L"steam.exe") == 0;
+}
+bool steamWebHelper(HANDLE process) {
+    std::wstring image(32768, L'\0');
+    DWORD length = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &length)) return false;
+    image.resize(length);
+    return _wcsicmp(std::filesystem::path(image).filename().c_str(), L"steamwebhelper.exe") == 0;
+}
+std::unordered_map<DWORD, DWORD> processParents() {
+    std::unordered_map<DWORD, DWORD> parents;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return parents;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            parents.emplace(entry.th32ProcessID, entry.th32ParentProcessID);
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return parents;
+}
+DWORD steamInstanceForHelper(HANDLE helper, DWORD pid, const std::filesystem::path& executable,
+        const std::unordered_map<DWORD, DWORD>& parents) {
+    if (!steamWebHelper(helper)) return 0;
+    FILETIME childTime{}, exitTime{}, kernel{}, user{};
+    if (!GetProcessTimes(helper, &childTime, &exitTime, &kernel, &user)) return 0;
+    for (size_t step = 0; step < parents.size(); ++step) {
+        const auto parent = parents.find(pid);
+        if (parent == parents.end() || !parent->second || parent->second == pid) return 0;
+        pid = parent->second;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) return 0;
+        FILETIME parentTime{};
+        const bool valid = GetProcessTimes(process, &parentTime, &exitTime, &kernel, &user) &&
+            CompareFileTime(&parentTime, &childTime) <= 0;
+        const bool root = valid && sameExecutable(process, executable);
+        const bool helperParent = valid && steamWebHelper(process);
+        CloseHandle(process);
+        if (root) return pid;
+        if (!helperParent) return 0;
+        childTime = parentTime;
+    }
+    return 0;
+}
+std::vector<ApplicationWindow> executableWindows(HDESK desktop,
+        const std::filesystem::path& executable, bool visibleOnly = true) {
+    auto windows = applicationWindows(desktop, visibleOnly);
+    const bool steam = isSteamClient(executable);
+    const auto parents = steam ? processParents() : std::unordered_map<DWORD, DWORD>{};
+    std::erase_if(windows, [&](ApplicationWindow& window) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window.pid);
+        if (!process) return true;
+        if (sameExecutable(process, executable)) window.instancePid = window.pid;
+        else if (steam) window.instancePid = steamInstanceForHelper(process, window.pid, executable, parents);
+        CloseHandle(process);
+        return !window.instancePid;
+    });
+    return windows;
 }
 struct ClosingApplications {
     struct Process {
@@ -450,6 +529,96 @@ bool closeWorkspaceApplications(Panel& panel) {
         L"Сохраните данные и закройте их, затем повторите выход из HideDesktop.");
     return false;
 }
+
+bool closePrimaryInstance(const std::filesystem::path& executable) {
+    ClosingApplications apps;
+    const auto windows = executableWindows(primary, executable, false);
+    for (const auto& window : windows) {
+        if (!apps.contains(window.instancePid)) {
+            HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window.instancePid);
+            if (!process || !sameExecutable(process, executable)) {
+                if (process) CloseHandle(process);
+                return false;
+            }
+            apps.targets.push_back({process, window.instancePid, false});
+        }
+    }
+    const bool steam = isSteamClient(executable);
+    if (steam && !apps.targets.empty()) {
+        // Closing Steam's main window only minimizes it to the tray. Ask
+        // the client itself to perform its normal shutdown instead.
+        std::wstring command = L"\"" + executable.wstring() + L"\" -shutdown";
+        const auto directory = executable.parent_path().wstring();
+        wchar_t target[] = L"WinSta0\\Default";
+        STARTUPINFOW si{sizeof(si)};
+        si.lpDesktop = target;
+        PROCESS_INFORMATION request{};
+        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                0, nullptr, directory.c_str(), &si, &request)) return false;
+        CloseHandle(request.hThread);
+        CloseHandle(request.hProcess);
+    } else {
+        for (const auto& window : windows) {
+            if (!IsWindowVisible(window.window)) continue;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window.window, &pid);
+            if (pid != window.pid) continue;
+            HWND owner = GetWindow(window.window, GW_OWNER);
+            if (!owner || !IsWindowVisible(owner)) PostMessageW(window.window, WM_CLOSE, 0, 0);
+        }
+    }
+    const ULONGLONG deadline = GetTickCount64() + (steam ? 20000 : 8000);
+    do {
+        const bool exited = std::all_of(apps.targets.begin(), apps.targets.end(),
+            [](const ClosingApplications::Process& process) {
+                return WaitForSingleObject(process.handle, 0) == WAIT_OBJECT_0;
+            });
+        if (exited && executableWindows(primary, executable, false).empty()) return true;
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+struct LaunchAttempt {
+    HANDLE process = nullptr;
+    DWORD pid = 0;
+    DWORD error = 0;
+};
+LaunchAttempt startOnWorkspace(const std::filesystem::path& executable, std::wstring command,
+        std::wstring target) {
+    const auto directory = executable.parent_path().wstring();
+    STARTUPINFOW si{sizeof(si)};
+    si.lpDesktop = target.data();
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_NEW_CONSOLE, nullptr, directory.c_str(), &si, &pi))
+        return {nullptr, 0, GetLastError()};
+    CloseHandle(pi.hThread);
+    return {pi.hProcess, pi.dwProcessId, 0};
+}
+bool workspaceWindowAppeared(const std::filesystem::path& executable, DWORD pid) {
+    return (pid && hasWindow(applicationWindows(workspace), pid)) ||
+        !executableWindows(workspace, executable, !isSteamClient(executable)).empty();
+}
+bool steamBlockedOnPrimary(const std::filesystem::path& executable) {
+    return isSteamClient(executable) && !executableWindows(primary, executable, false).empty() &&
+        executableWindows(workspace, executable, false).empty();
+}
+bool launchDidNotOpenWorkspace(const std::filesystem::path& executable, const LaunchAttempt& attempt) {
+    if (!attempt.process) return true;
+    const ULONGLONG deadline = GetTickCount64() + 4000;
+    do {
+        if (workspaceWindowAppeared(executable, attempt.pid)) return false;
+        if (attempt.pid && hasWindow(applicationWindows(primary), attempt.pid)) return true;
+        if (WaitForSingleObject(attempt.process, 0) == WAIT_OBJECT_0) {
+            // Some applications exit a launcher process before its new window appears.
+            Sleep(600);
+            return !workspaceWindowAppeared(executable, attempt.pid);
+        }
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+    // A still-running process might simply need more time to initialize.
+    return false;
+}
 void launch(Panel& panel) {
     if (!running || stopping || busy.exchange(true)) return;
     struct BusyGuard {
@@ -466,19 +635,52 @@ void launch(Panel& panel) {
     bool selected = GetOpenFileNameW(&picker) != FALSE;
     if (!selected) return;
     std::filesystem::path path(buffer.data());
-    std::wstring command = L"\"" + path.wstring() + L"\"", target = qualifiedName;
-    auto directory = path.parent_path().wstring();
-    STARTUPINFOW si{sizeof(si)};
-    si.lpDesktop = target.data();
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE,
-            CREATE_NEW_CONSOLE, nullptr, directory.c_str(), &si, &pi)) {
-        alert(panel.window, L"Application launch failed.", GetLastError());
+    std::wstring command, target = qualifiedName;
+    std::error_code profileError;
+    const auto profileRoot = configPath.empty() ? std::filesystem::path{} :
+        configPath.parent_path() / L"BrowserProfiles";
+    if (!workspaceLaunchCommand(path, profileRoot, command, profileError)) {
+        alert(panel.window, L"Не удалось создать отдельный профиль браузера.", static_cast<DWORD>(profileError.value()));
         return;
     }
-    CloseHandle(pi.hThread);
-    { std::lock_guard lock(processMutex); processes.push_back(pi.hProcess); }
-    if (!panel.alternate && ensureRecovery(panel.window)) switchTo(workspace, panel.window);
+    const bool openOnPrimary = !executableWindows(primary, path, false).empty();
+    const bool blockedSteam = steamBlockedOnPrimary(path);
+    // Steam is a known single-instance application, including when its
+    // windows are hidden in the tray. Ask before starting another client.
+    LaunchAttempt attempt = blockedSteam ? LaunchAttempt{} : startOnWorkspace(path, command, target);
+    bool retry = false;
+    if (openOnPrimary && launchDidNotOpenWorkspace(path, attempt)) {
+        if (attempt.process) { CloseHandle(attempt.process); attempt = {}; }
+        if (!executableWindows(primary, path, false).empty()) {
+            const std::wstring message = L"Приложение «" + path.filename().wstring() +
+                L"» уже открыто на основном рабочем столе.\n\n"
+                L"Закрыть его и повторить запуск во втором пространстве?";
+            if (MessageBoxW(panel.window, message.c_str(), L"HideDesktop",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+            if (panel.alternate && !switchTo(primary, panel.window)) return;
+            if (!closePrimaryInstance(path)) {
+                if (panel.alternate) switchTo(workspace, panel.window);
+                alert(panel.window, L"Программа ещё работает на основном столе. "
+                    L"Сохраните данные и закройте её, затем повторите запуск.");
+                return;
+            }
+        }
+        retry = true;
+        attempt = startOnWorkspace(path, command, target);
+    }
+    if (!attempt.process) {
+        if (retry && panel.alternate) switchTo(workspace, panel.window);
+        alert(panel.window, L"Не удалось запустить приложение.", attempt.error);
+        return;
+    }
+    if (retry && launchDidNotOpenWorkspace(path, attempt)) {
+        CloseHandle(attempt.process);
+        if (panel.alternate) switchTo(workspace, panel.window);
+        alert(panel.window, L"После повторного запуска окно приложения не появилось.");
+        return;
+    }
+    { std::lock_guard lock(processMutex); processes.push_back(attempt.process); }
+    if ((!panel.alternate || retry) && ensureRecovery(panel.window)) switchTo(workspace, panel.window);
 }
 
 int px(HWND window, int value) { return MulDiv(value, static_cast<int>(GetDpiForWindow(window)), 96); }
@@ -1099,11 +1301,225 @@ int testWorkspaceAudio() {
     CloseDesktop(testDesktop);
     return passed ? 0 : 2;
 }
+
+int testBrowserIsolation(const std::filesystem::path& executable) {
+    std::ofstream log("HideDesktop-browser-test.log", std::ios::trunc);
+    const auto suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring names[] = {L"HideDesktop.BrowserTest.A." + suffix, L"HideDesktop.BrowserTest.B." + suffix};
+    HDESK desktops[2]{};
+    std::thread createDesktops([&] {
+        for (size_t index = 0; index < 2; ++index)
+            desktops[index] = CreateDesktopW(names[index].c_str(), nullptr, nullptr, 0, desktopAccess, nullptr);
+    });
+    createDesktops.join();
+    HDESK original = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+    std::error_code error;
+    const auto temporary = std::filesystem::temp_directory_path(error);
+    const auto profileRoot = temporary / (L"HideDesktop.BrowserTest." + suffix);
+    const bool profilesCreated = !error && std::filesystem::create_directory(profileRoot, error) && !error;
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    PROCESS_INFORMATION children[2]{};
+    auto jobWindows = [&](HDESK desktop) {
+        auto windows = applicationWindows(desktop);
+        std::erase_if(windows, [&](const ApplicationWindow& window) {
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, window.pid);
+            BOOL member = FALSE;
+            if (process) {
+                IsProcessInJob(process, job, &member);
+                CloseHandle(process);
+            }
+            return !member;
+        });
+        return windows;
+    };
+    bool passed = desktops[0] && desktops[1] && original && profilesCreated && job &&
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    DWORD owners[2]{};
+    for (size_t index = 0; passed && index < 2; ++index) {
+        std::wstring command;
+        passed = workspaceLaunchCommand(executable, profileRoot / (index == 0 ? L"one" : L"two"),
+            command, error);
+        if (!passed || command == L"\"" + executable.wstring() + L"\"") {
+            passed = false;
+            break;
+        }
+        if (command.find(L"--user-data-dir=") != std::wstring::npos)
+            command += L" --disable-background-networking --disable-sync";
+        command += L" about:blank";
+        std::wstring target = L"WinSta0\\" + names[index];
+        const std::wstring directory = executable.parent_path().wstring();
+        STARTUPINFOW si{sizeof(si)};
+        si.lpDesktop = target.data();
+        auto& child = children[index];
+        passed = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_SUSPENDED, nullptr, directory.c_str(), &si, &child) != FALSE;
+        if (!passed) break;
+        if (!AssignProcessToJobObject(job, child.hProcess)) {
+            // This is a suspended, test-only process with a new empty profile.
+            TerminateProcess(child.hProcess, ERROR_CANCELLED);
+            passed = false;
+            break;
+        }
+        ResumeThread(child.hThread);
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto windows = jobWindows(desktops[index]);
+            if (!windows.empty()) {
+                owners[index] = windows.front().pid;
+                break;
+            }
+            Sleep(100);
+        }
+        passed = owners[index] != 0;
+        log << "Browser instance " << index + 1 << " has workspace window: " << passed << "\n";
+    }
+    const bool simultaneous = passed && owners[0] != owners[1] &&
+        !jobWindows(desktops[0]).empty() && !jobWindows(desktops[1]).empty();
+    const bool primaryUnaffected = original && job && jobWindows(original).empty();
+    passed = simultaneous && primaryUnaffected;
+    log << "Two independent visible browser instances: " << simultaneous << "\n"
+        << "No test browser window on actual primary desktop: " << primaryUnaffected << "\n"
+        << "Result: " << (passed ? 0 : 2) << "\n";
+    if (job) {
+        for (HDESK desktop : desktops) {
+            if (desktop) for (const auto& window : jobWindows(desktop))
+                PostMessageW(window.window, WM_CLOSE, 0, 0);
+        }
+        for (const auto& child : children) if (child.hProcess) WaitForSingleObject(child.hProcess, 2000);
+        CloseHandle(job);
+    }
+    for (const auto& child : children) {
+        if (child.hThread) CloseHandle(child.hThread);
+        if (child.hProcess) {
+            WaitForSingleObject(child.hProcess, 2000);
+            CloseHandle(child.hProcess);
+        }
+    }
+    for (HDESK desktop : desktops) if (desktop) CloseDesktop(desktop);
+    if (original) CloseDesktop(original);
+    if (profilesCreated) std::filesystem::remove_all(profileRoot, error);
+    return passed ? 0 : 2;
+}
+
+LRESULT CALLBACK instanceProbeProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
+int singleInstanceProbe(HINSTANCE module, const wchar_t* name) {
+    HANDLE singleton = CreateMutexW(nullptr, FALSE, name);
+    if (!singleton) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(singleton);
+        return 0;
+    }
+    WNDCLASSW cls{};
+    cls.hInstance = module;
+    cls.lpszClassName = L"HideDesktop.SingleInstanceProbe";
+    cls.lpfnWndProc = instanceProbeProc;
+    cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&cls);
+    HWND window = CreateWindowExW(0, cls.lpszClassName, L"Single instance probe",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 180,
+        nullptr, nullptr, module, nullptr);
+    if (window) loop(window);
+    CloseHandle(singleton);
+    return window ? 0 : 1;
+}
+int testSingleInstanceLaunch() {
+    std::ofstream log("HideDesktop-single-instance-test.log", std::ios::trunc);
+    const auto suffix = std::to_wstring(GetCurrentProcessId());
+    const std::wstring primaryName = L"HideDesktop.InstanceTest.Main." + suffix;
+    const std::wstring workspaceName = L"HideDesktop.InstanceTest.Secondary." + suffix;
+    std::thread creator([&] {
+        primary = CreateDesktopW(primaryName.c_str(), nullptr, nullptr, 0, desktopAccess, nullptr);
+        workspace = CreateDesktopW(workspaceName.c_str(), nullptr, nullptr, 0, desktopAccess, nullptr);
+    });
+    creator.join();
+    std::wstring image(32768, L'\0');
+    image.resize(GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size())));
+    const std::filesystem::path executable(image);
+    const std::wstring command = L"\"" + image + L"\" --single-instance-probe Local\\HideDesktop.InstanceTest." + suffix;
+    LaunchAttempt original{}, failed{}, moved{};
+    auto waitWindow = [&](HDESK desktop, DWORD pid) {
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (hasWindow(applicationWindows(desktop), pid)) return true;
+            Sleep(100);
+        }
+        return false;
+    };
+    if (primary && workspace) original = startOnWorkspace(executable, command, L"WinSta0\\" + primaryName);
+    const bool opened = original.process && waitWindow(primary, original.pid);
+    if (opened) failed = startOnWorkspace(executable, command, L"WinSta0\\" + workspaceName);
+    const bool detected = opened && !executableWindows(primary, executable).empty() &&
+        launchDidNotOpenWorkspace(executable, failed);
+    const bool preserved = detected && WaitForSingleObject(original.process, 0) == WAIT_TIMEOUT;
+    const bool closed = preserved && closePrimaryInstance(executable) &&
+        WaitForSingleObject(original.process, 0) == WAIT_OBJECT_0;
+    if (closed) moved = startOnWorkspace(executable, command, L"WinSta0\\" + workspaceName);
+    const bool retried = moved.process && waitWindow(workspace, moved.pid) &&
+        executableWindows(primary, executable).empty();
+    log << "Original application on primary desktop: " << opened << "\n"
+        << "Blocked second launch detected: " << detected << "\n"
+        << "Original process remains before confirmation: " << preserved << "\n"
+        << "Confirmed close completed: " << closed << "\n"
+        << "Application reopened on workspace: " << retried << "\n"
+        << "Result: " << (retried ? 0 : 2) << "\n";
+    for (const auto& window : applicationWindows(workspace)) PostMessageW(window.window, WM_CLOSE, 0, 0);
+    for (const auto& test : {original, failed, moved}) {
+        if (!test.process) continue;
+        if (WaitForSingleObject(test.process, 2000) == WAIT_TIMEOUT)
+            TerminateProcess(test.process, ERROR_CANCELLED);
+        CloseHandle(test.process);
+    }
+    if (workspace) CloseDesktop(workspace);
+    if (primary) CloseDesktop(primary);
+    return retried ? 0 : 2;
+}
+int testSteamDetection(const std::filesystem::path& executable) {
+    std::ofstream log("HideDesktop-steam-test.log", std::ios::trunc);
+    primary = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+    workspace = OpenDesktopW(desktopName, 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+    const auto visible = executableWindows(primary, executable);
+    const auto allPrimary = executableWindows(primary, executable, false);
+    const auto allWorkspace = executableWindows(workspace, executable, false);
+    const bool prompt = steamBlockedOnPrimary(executable);
+    log << "Visible Steam windows on primary: " << visible.size() << "\n"
+        << "All Steam windows on primary: " << allPrimary.size() << "\n"
+        << "Steam windows on secondary: " << allWorkspace.size() << "\n"
+        << "Offer to close Steam before launching: " << prompt << "\n"
+        << "Result: " << (prompt ? 0 : 2) << "\n";
+    if (workspace) CloseDesktop(workspace);
+    if (primary) CloseDesktop(primary);
+    return prompt ? 0 : 2;
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (args && argc == 3 && wcscmp(args[1], L"--steam-detection-test") == 0) {
+        const auto executable = std::filesystem::path(args[2]);
+        LocalFree(args);
+        return testSteamDetection(executable);
+    }
+    if (args && argc == 3 && wcscmp(args[1], L"--single-instance-probe") == 0) {
+        int result = singleInstanceProbe(module, args[2]);
+        LocalFree(args);
+        return result;
+    }
+    if (args && argc == 2 && wcscmp(args[1], L"--single-instance-self-test") == 0) {
+        LocalFree(args);
+        return testSingleInstanceLaunch();
+    }
+    if (args && argc == 3 && wcscmp(args[1], L"--browser-self-test") == 0) {
+        const auto browser = std::filesystem::path(args[2]);
+        LocalFree(args);
+        return testBrowserIsolation(browser);
+    }
     if (args && argc == 2 && wcscmp(args[1], L"--audio-self-test") == 0) {
         LocalFree(args);
         return testWorkspaceAudio();
