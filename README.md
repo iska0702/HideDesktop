@@ -1,33 +1,33 @@
 # HideDesktop
 
-Приложение Win32 для Windows 11, C++20. Оно создаёт дополнительный объект
-Win32 Desktop в интерактивной оконной станции текущего сеанса Windows.
+HideDesktop is a C++20 Win32 application for Windows 11 that creates an independent desktop object in the interactive window station of the current Windows session.
 
-## Возможности
+[Download the latest Windows x64 release](https://github.com/iska0702/HideDesktop/releases/latest)
 
-- Два рабочих пространства: основной рабочий стол `Default` и
-  `HideDesktop.Workspace`.
-- Переключение по Ctrl + Alt + F9, с возможностью изменить сочетание в настройках.
-- Аварийное возвращение по Ctrl + Alt + F12.
-- Запуск EXE-программ непосредственно в дополнительном пространстве.
-- Открытые окна и процессы продолжают работу при переключении.
-- Звук приложений второго пространства автоматически приглушается при его
-  скрытии и восстанавливается при возвращении.
-- Переключаются все мониторы сеанса. Для дополнительного пространства создаётся
-  отдельное окно фона на каждом мониторе.
-- Русскоязычная панель управления, тёмная тема, масштабирование DPI и меню в трее.
-- Независимый процесс восстановления, наблюдающий за главным процессом.
-- Настройки сохраняются в `config.json`.
+## Features
 
-## Сборка
+- Two independent workspaces: the primary desktop (`Default`) and `HideDesktop.Workspace`.
+- Switch workspaces with Ctrl + Alt + F9, or configure your own shortcut.
+- Return to the primary desktop in an emergency with Ctrl + Alt + F12.
+- Launch EXE applications directly in the secondary workspace.
+- Keep application windows and processes running while switching workspaces.
+- Automatically mute audio from the hidden secondary workspace and restore it on return.
+- Switch all monitors in the current session, with a separate background window on each monitor.
+- Russian-language control panel, dark theme, DPI-aware layout, and system tray integration.
+- Independent recovery process that monitors the controller.
+- Settings stored in `config.json`.
 
-В Visual Studio Installer установите рабочую нагрузку **Разработка классических
-приложений на C++**, компилятор MSVC и Windows 11 SDK. Требуется CMake 3.20+
-(для генератора Visual Studio 2026 — CMake 4.2+).
+## Download and run
+
+Download `HideDesktop.exe` from [Releases](https://github.com/iska0702/HideDesktop/releases/latest) and launch it from your primary Windows desktop. The application requires Windows 11 x64 and runs with standard user permissions. If Windows reports a missing MSVC runtime DLL, install the [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
+
+## Build from source
+
+In Visual Studio Installer, install the **Desktop development with C++** workload, the MSVC compiler, and the Windows 11 SDK. CMake 3.20 or later is required (CMake 4.2 or later for the Visual Studio 2026 generator).
 
 ### Visual Studio 2026
 
-Откройте PowerShell в корне проекта и выполните:
+Open PowerShell in the project root and run:
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
@@ -41,50 +41,33 @@ cmake -S . -B build-vs2022 -G "Visual Studio 17 2022" -A x64
 cmake --build build-vs2022 --config Release
 ```
 
-Исполняемый файл находится в каталоге соответствующей сборки
-(`build/Release/HideDesktop.exe` или `build-vs2022/Release/HideDesktop.exe`).
-Можно также открыть сгенерированное решение или корневую папку проекта,
-выбрать конфигурацию Release и запустить сборку в Visual Studio.
+The executable is produced in the corresponding build directory:
 
-## Использование
+- `build/Release/HideDesktop.exe`
+- `build-vs2022/Release/HideDesktop.exe`
 
-1. Запустите **HideDesktop.exe** с обычного рабочего стола Windows. Программа
-   запускается в фоновом режиме, её иконка появляется в системном трее.
-   Дважды щёлкните по иконке, чтобы открыть настройки.
-2. Нажмите **Создать пространство**.
-3. Нажмите **Переключить** или Ctrl + Alt + F9. Можно сразу нажать горячую
-   клавишу — пространство будет создано автоматически.
-4. На дополнительном рабочем столе нажмите **Запустить приложение**,
-   выберите нужный EXE-файл. Окно программы будет открыто в этом пространстве,
-   если приложение поддерживает запуск на указанном Win32 Desktop.
-5. Вернитесь на основной рабочий стол той же клавишей либо кнопкой
-   **Вернуться на основной стол**.
-6. Для аварийного возврата нажмите Ctrl + Alt + F12.
-7. Для изменения сочетания нажмите поле горячей клавиши, введите новое
-   сочетание с Ctrl, Alt или Shift и нажмите **Сохранить**.
-8. Закройте приложения в дополнительном пространстве перед его удалением.
-   Если ещё работают запущенные процессы или есть открытые окна, программа
-   сообщит об этом.
+Alternatively, open the generated solution or the project root in Visual Studio, select the Release configuration, and build.
 
-Крестик главного окна скрывает его в трей. Двойной щелчок по иконке возвращает
-настройки, правый щелчок открывает меню. Щелчок по свободному фону дополнительного
-стола возвращает его панель управления поверх остальных окон. При выборе
-**Выход** в трее HideDesktop отправляет открытым окнам второго пространства
-запрос на штатное закрытие и ждёт завершения процессов до 5 секунд.
-Если запущенные самим HideDesktop процессы продолжают работать, можно
-подтвердить их принудительное завершение. При отказе контроллер продолжает
-работать, чтобы можно было сохранить данные и закрыть программы самостоятельно.
-Приложения с окнами на основном столе сохраняют свои процессы после закрытия
-окон второго пространства.
+## Usage
 
-Главное окно и панель второго пространства используют стиль служебного окна
-Win32. В обычном фоновом режиме HideDesktop виден как процесс Windows.
-Группировка процессов по категориям в диспетчере задач зависит от Windows.
+1. Launch **HideDesktop.exe** from the primary Windows desktop. The application starts in the background with an icon in the notification area. Double-click the icon to open settings.
+2. Select **Create workspace** (`Создать пространство`).
+3. Select **Switch workspace** (`Переключить`) or press Ctrl + Alt + F9. Pressing the shortcut before creating a workspace will create it automatically.
+4. In the secondary workspace, select **Launch application** (`Запустить приложение`) and choose an EXE file. Its window will appear in the secondary workspace if the application supports the specified Win32 Desktop.
+5. Return to the primary desktop using the same shortcut or **Return to primary desktop** (`Вернуться на основной стол`).
+6. Press Ctrl + Alt + F12 for an emergency return.
+7. To change the shortcut, select the hotkey field, enter a new combination using Ctrl, Alt, or Shift, and select **Save** (`Сохранить`).
+8. Close applications in the secondary workspace before removing it. HideDesktop will notify you if running processes or open windows remain.
 
-## Конфигурация
+Closing the main settings window sends the controller to the system tray. Double-click the tray icon to open settings, or right-click it for the tray menu. Clicking an empty area of the secondary workspace background brings its control panel to the front.
 
-Файл создаётся для текущего пользователя по пути
-`%LOCALAPPDATA%\HideDesktop\config.json` с настройками по умолчанию:
+When you select **Exit** (`Выход`) from the tray menu, HideDesktop requests a normal close for open windows in the secondary workspace and waits up to five seconds for their application processes to exit. For processes launched by HideDesktop that remain running, you can confirm forced termination. If you decline, the controller remains active so you can save your work and close the applications manually. Applications with windows on the primary desktop keep their processes running after their secondary workspace windows close.
+
+The main and secondary panels use the Win32 tool-window style. During normal background operation, HideDesktop is visible as a Windows process. Windows determines Task Manager process categories.
+
+## Configuration
+
+HideDesktop creates a configuration file for the current user at `%LOCALAPPDATA%\HideDesktop\config.json` with the following defaults:
 
 ```json
 {
@@ -93,62 +76,27 @@ Win32. В обычном фоновом режиме HideDesktop виден ка
 }
 ```
 
-Поле `modifiers` является битовой маской Win32 (Alt = 1, Ctrl = 2, Shift = 4).
-Поле `key` содержит десятичный виртуальный код клавиши (F9 = 120).
-Редактировать настройки удобнее через интерфейс приложения. Запись выполняется
-во временный файл с последующей заменой основного файла.
+The `modifiers` field is a Win32 modifier bitmask (Alt = 1, Ctrl = 2, Shift = 4). The `key` field is the decimal virtual-key code (F9 = 120).
 
-## Архитектура и ограничения
+Use the application interface to edit settings. The configuration is written to a temporary file and then replaced.
 
-- Главный поток привязан к `Default`, хранит дескрипторы Desktop и управляет
-  конфигурацией, треем и контроллером.
-- Выделенный GUI-поток открывает существующий дополнительный Desktop через
-  `OpenDesktopW` либо создаёт его через `CreateDesktopW`, после чего
-  вызывает `SetThreadDesktop` до создания окон.
-- `SwitchDesktop` переключает текущий интерактивный Desktop без остановки
-  процессов. Объект Win32 Desktop существует отдельно от виртуальных рабочих
-  столов Explorer, управляемых через Win + Tab.
-- `RegisterHotKey` регистрирует горячую клавишу переключения. Windows может
-  возвращать ERROR_HOTKEY_ALREADY_REGISTERED при повторной регистрации одной
-  комбинации на втором Desktop. В этом случае используется регистрация
-  контроллера и локальная проверка состояния выбранной комбинации с интервалом
-  50 мс в дополнительном пространстве. Защита от повторного переключения
-  действует в течение 250 мс.
-- Microsoft резервирует F12 для отладчика. Для аварийной комбинации
-  Ctrl + Alt + F12 используется `GetAsyncKeyState` в отдельном потоке
-  дополнительного Desktop с высокоточным таймером на 5 мс. Возврат не зависит
-  от очереди сообщений панели. Действуют ограничения UIPI и Win32 Desktop API
-  на доступ к состоянию клавиатуры.
-- Отдельная инициированная контроллером копия EXE ожидает завершения главного
-  процесса. Если в момент сбоя активен дополнительный Desktop, она вызывает
-  `SwitchDesktop(Default)`. При недоступности входного Desktop ожидание
-  продолжается до появления доступного Desktop.
-- Приложения запускаются с помощью `CreateProcessW`, указывая
-  `STARTUPINFOW.lpDesktop = WinSta0\HideDesktop.Workspace`.
-- Процесс восстановления следит за активным Desktop и аудиосеансами всех
-  активных устройств воспроизведения. При скрытии второго пространства
-  он отключает звук связанных с ним WASAPI-сеансов, сохраняет исходное
-  состояние mute и восстанавливает его при возвращении или выходе.
-  Общие межпроцессные сеансы, системные звуки и приложения с видимыми окнами
-  на основном столе пропускаются, поскольку Windows не позволяет раздельно
-  управлять звуком двух пространств внутри одного общего аудиосеанса.
-- Используется обычный пользовательский контекст `asInvoker`. Все процессы
-  доступны стандартным средствам мониторинга Windows.
-- Дополнительный Desktop имеет собственную панель и фон. Оболочка Explorer,
-  меню «Пуск», системный трей и некоторые интеграции Windows принадлежат
-  основному столу. Универсальные приложения, программы с единственным
-  экземпляром и приложения, использующие брокеры запуска или Windows Terminal,
-  могут перенаправить окно на основной стол или отказать в запуске.
-- Windows не позволяет переключаться при активном защищённом столе UAC,
-  экранной блокировке или в некоторых служебных сеансах. Администраторские
-  процессы и защищённые окна могут ограничивать доступ к состоянию клавиатуры.
-- Переключение относится ко всему интерактивному сеансу, поэтому отдельное
-  пространство занимает все мониторы одновременно.
-- Windows освобождает Desktop, когда закрыты все связанные дескрипторы и
-  завершены использующие его потоки. Если приложение удерживает Desktop
-  самостоятельно, он может сохраниться после удаления панели.
+## Architecture and limitations
 
-Документация Win32 API:
+- The main thread runs on `Default`, holds the desktop handles, and manages configuration, the system tray, and the controller.
+- A dedicated GUI thread opens the existing secondary desktop with `OpenDesktopW` or creates it with `CreateDesktopW`. It calls `SetThreadDesktop` before creating windows.
+- `SwitchDesktop` switches the interactive desktop while processes remain running. Win32 Desktop objects exist independently of Explorer's virtual desktops managed through Win + Tab.
+- `RegisterHotKey` registers the switching shortcut. Windows may return `ERROR_HOTKEY_ALREADY_REGISTERED` when the same combination is registered on the secondary Desktop. HideDesktop then uses the controller registration together with a local keyboard-state check every 50 ms in the secondary workspace. A 250 ms debounce prevents repeated switching.
+- Microsoft reserves F12 for debuggers. For Ctrl + Alt + F12, HideDesktop uses `GetAsyncKeyState` in a dedicated secondary-desktop thread with a high-resolution 5 ms timer. Emergency return operates independently of the panel's message queue, subject to UIPI and Win32 Desktop API keyboard-access limitations.
+- A separate copy of the EXE monitors the controller process. If the controller crashes while the secondary Desktop is active, the recovery process calls `SwitchDesktop(Default)`. If the input Desktop is unavailable, it waits until a Desktop becomes available.
+- Applications are started with `CreateProcessW` and `STARTUPINFOW.lpDesktop = WinSta0\HideDesktop.Workspace`.
+- The recovery process monitors the active Desktop and WASAPI audio sessions on all active playback devices. When the secondary workspace is hidden, it mutes associated audio sessions, saves their original mute state, and restores it on return or exit. Shared cross-process sessions, system sounds, and applications with visible windows on the primary desktop are skipped because a shared audio session cannot be controlled separately for each workspace.
+- HideDesktop uses the standard `asInvoker` user context. Standard Windows monitoring tools can see all processes.
+- The secondary Desktop has its own background and control panel. Explorer, the Start menu, the system tray, and certain Windows integrations belong to the primary desktop. Universal apps, single-instance applications, Windows Terminal, and applications that use launch brokers may redirect their windows to the primary desktop or fail to launch.
+- Windows restricts switching while a UAC secure desktop, lock screen, or certain service sessions are active. Elevated processes and protected windows can restrict keyboard-state access.
+- Desktop switching applies to the entire interactive session, so the secondary workspace uses all monitors together.
+- Windows releases a Desktop when all associated handles are closed and threads using it have exited. An application holding its own Desktop reference may keep it alive after the control panel is removed.
+
+### Win32 API documentation
 
 - [CreateDesktopW](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createdesktopw)
 - [SetThreadDesktop](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setthreaddesktop)
@@ -157,15 +105,11 @@ Win32. В обычном фоновом режиме HideDesktop виден ка
 - [GetAsyncKeyState](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getasynckeystate)
 - [STARTUPINFOW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow)
 
-## Проверка сборки
+## Testing
 
-Встроенная диагностика создаёт Desktop без переключения экрана, проверяет
-назначение дочернего процесса на него, изменение горячей клавиши, запуск
-процесса восстановления и удаление пространства. Отдельный тест запускает
-`charmap.exe` и `winver.exe` в тестовом Desktop и проверяет, что команда
-«Выход» закрывает оба процесса и окно контроллера.
+The built-in self-test creates an isolated Desktop without switching the screen. It verifies child process desktop assignment, shortcut changes, the recovery process, and workspace removal. A separate step starts `charmap.exe` and `winver.exe` in the test Desktop and confirms that the tray Exit command closes both processes and the controller window.
 
-Запустите из каталога с EXE при закрытом HideDesktop:
+From the directory containing the EXE, with HideDesktop closed, run:
 
 ```powershell
 $p = Start-Process .\HideDesktop.exe -ArgumentList "--self-test" -Wait -PassThru
@@ -173,14 +117,11 @@ $p.ExitCode
 Get-Content .\HideDesktop-selftest.log
 ```
 
-Код завершения 0 означает, что все проверки прошли. Для визуальной проверки
-переключения откройте тестовую программу во втором пространстве, вернитесь
-по F9, снова переключитесь и проверьте состояние её окна. Затем попробуйте
-аварийное возвращение по F12 с Ctrl и Alt.
+Exit code 0 indicates that all checks passed.
 
-Отдельная проверка аудио создаёт два беззвучных WASAPI-сеанса и подтверждает
-приглушение дополнительного пространства, сохранение звука основного
-пространства и восстановление первоначальных настроек.
+For an interactive switching test, open a test application in the secondary workspace, return using Ctrl + Alt + F9, switch back, and verify that its window remains open. Then test emergency return using Ctrl + Alt + F12.
+
+An additional audio test creates two silent WASAPI sessions to verify secondary workspace muting, preservation of primary workspace audio, restoration of the original mute states, and automatic muting by the recovery process.
 
 ```powershell
 $p = Start-Process .\HideDesktop.exe -ArgumentList "--audio-self-test" -Wait -PassThru
@@ -188,7 +129,7 @@ $p.ExitCode
 Get-Content .\HideDesktop-audio-test.log
 ```
 
-## Структура проекта
+## Project structure
 
 ```text
 HideDesktop/
@@ -196,9 +137,9 @@ HideDesktop/
 ├── README.md
 ├── .gitignore
 └── src/
-    ├── main.cpp       # UI, контроллер, поток Desktop, восстановление
+    ├── main.cpp            # UI, controller, Desktop thread, recovery
     ├── workspace_audio.h
-    ├── workspace_audio.cpp # управление аудиосеансами WASAPI
-    ├── app.manifest   # DPI PerMonitorV2, asInvoker, common controls
-    └── app.rc         # ресурсы приложения
+    ├── workspace_audio.cpp # WASAPI audio session management
+    ├── app.manifest        # PerMonitorV2 DPI, asInvoker, common controls
+    └── app.rc              # Application resources
 ```
