@@ -3,6 +3,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <tlhelp32.h>
@@ -38,7 +39,8 @@ constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT screenshotMessage = WM_APP + 2;
 constexpr int screenshotHotkeyId = 3;
 constexpr wchar_t settingsEventName[] = L"Local\\HideDesktop.ShowSettings";
-enum ControlId { CreateSpace = 100, RemoveSpace, SwitchSpace, Launch, Save, HotkeyField, Exit, Show, TraySetting };
+enum ControlId { CreateSpace = 100, RemoveSpace, SwitchSpace, Launch, Save, HotkeyField, Exit, Show, TraySetting,
+    ShortcutPath, BrowseShortcut, SaveShortcut, SavedShortcuts, DeleteShortcut };
 constexpr COLORREF bg = RGB(24, 25, 29), surface = RGB(39, 41, 48),
     fg = RGB(239, 242, 249), accent = RGB(108, 166, 250), muted = RGB(166, 175, 191);
 
@@ -58,6 +60,10 @@ struct Panel {
     std::wstring notice;
     ULONGLONG noticeUntil = 0;
     std::vector<HWND> backgrounds;
+    HWND shortcutList = nullptr;
+    HIMAGELIST shortcutIcons = nullptr;
+    std::vector<std::filesystem::path> shortcuts;
+    unsigned shortcutRevision = 0;
     std::unique_ptr<WorkspaceTaskbars> taskbars;
     std::unique_ptr<WorkspaceOverlay> overlay;
 };
@@ -73,6 +79,7 @@ bool selfTest = false;
 bool showTrayIcon = true;
 std::thread worker;
 std::atomic_bool running{}, stopping{}, busy{};
+std::atomic_uint shortcutRevision{};
 std::atomic<ULONGLONG> lastSwitch{};
 std::mutex stateMutex, processMutex, keyboardMutex;
 std::mutex audioEventMutex;
@@ -655,8 +662,8 @@ struct LaunchAttempt {
     DWORD error = 0;
 };
 LaunchAttempt startOnWorkspace(const std::filesystem::path& executable, std::wstring command,
-        std::wstring target) {
-    const auto directory = executable.parent_path().wstring();
+        std::wstring target, const std::filesystem::path& workingDirectory = {}) {
+    const auto directory = (workingDirectory.empty() ? executable.parent_path() : workingDirectory).wstring();
     STARTUPINFOW si{sizeof(si)};
     si.lpDesktop = target.data();
     PROCESS_INFORMATION pi{};
@@ -827,22 +834,25 @@ bool launchDidNotOpenWorkspace(const std::filesystem::path& executable, const La
     // A still-running process might simply need more time to initialize.
     return false;
 }
-void launch(Panel& panel) {
+void launch(Panel& panel, const std::filesystem::path& selectedPath = {},
+        const std::wstring& arguments = {}, const std::filesystem::path& directory = {}) {
     if (!running || stopping || busy.exchange(true)) return;
     struct BusyGuard {
         ~BusyGuard() { busy = false; }
     } guard;
     if (stopping) return;
-    std::vector<wchar_t> buffer(32768);
-    OPENFILENAMEW picker{sizeof(picker)};
-    picker.hwndOwner = panel.window;
-    picker.lpstrFilter = L"Windows applications (*.exe)\0*.exe\0\0";
-    picker.lpstrFile = buffer.data();
-    picker.nMaxFile = static_cast<DWORD>(buffer.size());
-    picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    bool selected = GetOpenFileNameW(&picker) != FALSE;
-    if (!selected) return;
-    std::filesystem::path path(buffer.data());
+    std::filesystem::path path = selectedPath;
+    if (path.empty()) {
+        std::vector<wchar_t> buffer(32768);
+        OPENFILENAMEW picker{sizeof(picker)};
+        picker.hwndOwner = panel.window;
+        picker.lpstrFilter = L"Windows applications (*.exe)\0*.exe\0\0";
+        picker.lpstrFile = buffer.data();
+        picker.nMaxFile = static_cast<DWORD>(buffer.size());
+        picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if (!GetOpenFileNameW(&picker)) return;
+        path = buffer.data();
+    }
     std::wstring command, target = qualifiedName;
     std::error_code profileError;
     const auto profileRoot = configPath.empty() ? std::filesystem::path{} :
@@ -851,6 +861,19 @@ void launch(Panel& panel) {
         alert(panel.window, L"Не удалось создать отдельный профиль браузера.", static_cast<DWORD>(profileError.value()));
         return;
     }
+    if (!arguments.empty()) {
+        if (isolatedBrowserCommand(command)) {
+            std::wstring lower = arguments;
+            CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+            if (lower.find(L"--user-data-dir") != std::wstring::npos ||
+                (command.find(L" -no-remote -profile ") != std::wstring::npos &&
+                    (lower.find(L"-profile") != std::wstring::npos || lower.find(L"-p ") != std::wstring::npos))) {
+                alert(panel.window, L"Ярлык задаёт собственный профиль браузера. Уберите параметр профиля из ярлыка.");
+                return;
+            }
+        }
+        command += L" " + arguments;
+    }
     const DWORD movedPid = movedPrimaryInstance(path);
     const bool openOnPrimary = movedPid || !executableWindows(primary, path, false).empty();
     const bool blockedSteam = steamBlockedOnPrimary(path);
@@ -858,7 +881,7 @@ void launch(Panel& panel) {
     // Steam is a known single-instance application, including when its
     // windows are hidden in the tray. Ask before starting another client.
     LaunchAttempt attempt = blockedSteam || blockedMovedBrowser ?
-        LaunchAttempt{} : startOnWorkspace(path, command, target);
+        LaunchAttempt{} : startOnWorkspace(path, command, target, directory);
     bool retry = false;
     if (openOnPrimary && launchDidNotOpenWorkspace(path, attempt)) {
         if (attempt.process) { CloseHandle(attempt.process); attempt = {}; }
@@ -882,7 +905,7 @@ void launch(Panel& panel) {
             }
         }
         retry = true;
-        attempt = startOnWorkspace(path, command, target);
+        attempt = startOnWorkspace(path, command, target, directory);
     }
     if (!attempt.process) {
         if (retry && panel.alternate) switchTo(workspace, panel.window);
@@ -923,6 +946,7 @@ Key getField(Panel& panel) {
     if (HIBYTE(value) & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
     return {mods, LOBYTE(value)};
 }
+void refreshShortcuts(Panel& panel);
 void buildControls(Panel& panel) {
     panel.font = CreateFontW(-px(panel.window, 15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -958,6 +982,18 @@ void buildControls(Panel& panel) {
             SS_LEFT, 0, 29, 450, 480, 26);
         child(panel, L"STATIC", L"Снимок второго стола — Print Screen или Ctrl + Alt + Shift + F11",
             SS_LEFT, 0, 29, 478, 480, 28);
+        child(panel, L"STATIC", L"Добавить ярлык на второй стол (.exe или .lnk)", SS_LEFT, 0, 28, 515, 480, 24);
+        HWND path = child(panel, L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            ShortcutPath, 28, 545, 295, 45);
+        SendMessageW(path, EM_SETLIMITTEXT, 32767, 0);
+        SendMessageW(path, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Путь к файлу"));
+        button(L"Обзор…", BrowseShortcut, 330, 545, 85);
+        button(L"Добавить", SaveShortcut, 422, 545, 90);
+        HWND saved = child(panel, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST |
+            WS_VSCROLL | CBS_HASSTRINGS, SavedShortcuts, 28, 602, 367, 185);
+        SetWindowTheme(saved, L"DarkMode_Explorer", nullptr);
+        button(L"Удалить ярлык", DeleteShortcut, 402, 602, 110);
+        refreshShortcuts(panel);
     }
 }
 void refresh(Panel& panel) {
@@ -983,6 +1019,230 @@ void captureScreenshot(Panel& panel) {
     panel.noticeUntil = GetTickCount64() + 5000;
     refresh(panel);
 }
+struct ShortcutTarget {
+    std::filesystem::path executable, directory;
+    std::wstring arguments;
+};
+std::optional<ShortcutTarget> readShortcut(const std::filesystem::path& path) {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return {};
+    struct ComGuard {
+        HRESULT result;
+        ~ComGuard() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } guard{initialized};
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(__uuidof(ShellLink), nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&link))) || FAILED(link.As(&file)) ||
+        FAILED(file->Load(path.c_str(), STGM_READ))) return {};
+    std::vector<wchar_t> executable(32768), arguments(32768), directory(32768);
+    if (FAILED(link->GetPath(executable.data(), static_cast<int>(executable.size()), nullptr, 0)) ||
+        !executable[0] || FAILED(link->GetArguments(arguments.data(), static_cast<int>(arguments.size()))) ||
+        FAILED(link->GetWorkingDirectory(directory.data(), static_cast<int>(directory.size())))) return {};
+    ShortcutTarget target{executable.data(), directory.data(), arguments.data()};
+    if (_wcsicmp(target.executable.extension().c_str(), L".exe")) return {};
+    return target;
+}
+bool testShortcut(const std::filesystem::path& executable) {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized)) return false;
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"HideDesktop.ShortcutTest." + std::to_wstring(GetCurrentProcessId()) + L".lnk");
+    const auto directory = executable.parent_path();
+    const wchar_t* arguments = L"--probe-desktop \"Test desktop\"";
+    bool passed = false;
+    {
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(ShellLink), nullptr, CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&link))) && SUCCEEDED(link.As(&file)) &&
+            SUCCEEDED(link->SetPath(executable.c_str())) && SUCCEEDED(link->SetArguments(arguments)) &&
+            SUCCEEDED(link->SetWorkingDirectory(directory.c_str())) && SUCCEEDED(file->Save(path.c_str(), TRUE))) {
+            link.Reset();
+            file.Reset();
+            const auto target = readShortcut(path);
+            passed = target && target->executable == executable && target->directory == directory &&
+                target->arguments == arguments;
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    CoUninitialize();
+    return passed;
+}
+std::filesystem::path shortcutFolder() {
+    return configPath.empty() ? std::filesystem::path{} : configPath.parent_path() / L"Shortcuts";
+}
+void refreshShortcuts(Panel& panel) {
+    const HWND saved = panel.alternate ? nullptr : GetDlgItem(panel.window, SavedShortcuts);
+    if (!panel.shortcutList && !saved) return;
+    panel.shortcutRevision = shortcutRevision.load();
+    std::filesystem::path selected;
+    if (saved) {
+        const auto index = SendMessageW(saved, CB_GETCURSEL, 0, 0);
+        if (index >= 0 && static_cast<size_t>(index) < panel.shortcuts.size()) selected = panel.shortcuts[index];
+        SendMessageW(saved, CB_RESETCONTENT, 0, 0);
+    }
+    panel.shortcuts.clear();
+    const auto folder = shortcutFolder();
+    std::error_code error;
+    if (!folder.empty()) {
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            if (it->is_regular_file(error) && !_wcsicmp(it->path().extension().c_str(), L".lnk"))
+                panel.shortcuts.push_back(it->path());
+        }
+    }
+    std::sort(panel.shortcuts.begin(), panel.shortcuts.end());
+    if (saved) {
+        int selection = 0;
+        for (size_t i = 0; i < panel.shortcuts.size(); ++i) {
+            const auto name = panel.shortcuts[i].stem().wstring();
+            SendMessageW(saved, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+            if (panel.shortcuts[i] == selected) selection = static_cast<int>(i);
+        }
+        if (panel.shortcuts.empty()) {
+            SendMessageW(saved, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Нет сохранённых ярлыков"));
+        }
+        SendMessageW(saved, CB_SETCURSEL, selection, 0);
+        EnableWindow(saved, !panel.shortcuts.empty());
+        EnableWindow(GetDlgItem(panel.window, DeleteShortcut), !panel.shortcuts.empty());
+        return;
+    }
+    ListView_DeleteAllItems(panel.shortcutList);
+    ImageList_RemoveAll(panel.shortcutIcons);
+    auto insert = [&](std::wstring label, HICON itemIcon) {
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_IMAGE;
+        item.iItem = ListView_GetItemCount(panel.shortcutList);
+        item.pszText = label.data();
+        item.iImage = ImageList_AddIcon(panel.shortcutIcons, itemIcon ? itemIcon : icon);
+        ListView_InsertItem(panel.shortcutList, &item);
+    };
+    insert(L"Добавить ярлык", icon);
+    for (const auto& path : panel.shortcuts) {
+        SHFILEINFOW info{};
+        SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON);
+        insert(path.stem().wstring(), info.hIcon);
+        if (info.hIcon) DestroyIcon(info.hIcon);
+    }
+}
+bool createExecutableShortcut(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) return false;
+    bool saved = false;
+    {
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        saved = SUCCEEDED(CoCreateInstance(__uuidof(ShellLink), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+            SUCCEEDED(link.As(&file)) && SUCCEEDED(link->SetPath(source.c_str())) &&
+            SUCCEEDED(link->SetWorkingDirectory(source.parent_path().c_str())) &&
+            SUCCEEDED(file->Save(destination.c_str(), TRUE));
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return saved;
+}
+bool importShortcut(Panel& panel, HWND owner, const std::filesystem::path& source) {
+    const auto folder = shortcutFolder();
+    const bool executable = !_wcsicmp(source.extension().c_str(), L".exe");
+    const bool link = !_wcsicmp(source.extension().c_str(), L".lnk");
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(source, error) || (!executable && (!link || !readShortcut(source)))) {
+        alert(owner, L"Укажите существующий EXE-файл или ярлык EXE-приложения.");
+        return false;
+    }
+    if (!folder.empty()) std::filesystem::create_directories(folder, error);
+    if (folder.empty() || error) { alert(owner, L"Не удалось создать папку ярлыков."); return false; }
+    auto destination = folder / (source.stem().wstring() + L".lnk");
+    const bool replace = std::filesystem::exists(destination, error);
+    if (replace && std::filesystem::equivalent(source, destination, error)) return true;
+    if (replace &&
+        MessageBoxW(owner, L"Ярлык с таким именем уже существует. Заменить его?", L"HideDesktop",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+    const auto temporary = folder / (L".shortcut-" + std::to_wstring(GetCurrentThreadId()) + L".tmp");
+    const bool prepared = executable ? createExecutableShortcut(std::filesystem::absolute(source, error), temporary) :
+        std::filesystem::copy_file(source, temporary, std::filesystem::copy_options::overwrite_existing, error);
+    if (!prepared || !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH |
+        (replace ? MOVEFILE_REPLACE_EXISTING : 0))) {
+        const DWORD code = prepared ? GetLastError() : static_cast<DWORD>(error.value());
+        std::filesystem::remove(temporary, error);
+        alert(owner, L"Не удалось сохранить ярлык.", code);
+        return false;
+    }
+    ++shortcutRevision;
+    refreshShortcuts(panel);
+    return true;
+}
+std::optional<std::filesystem::path> chooseShortcut(HWND owner) {
+    PWSTR desktop = nullptr;
+    SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop);
+    std::vector<wchar_t> buffer(32768);
+    OPENFILENAMEW picker{sizeof(picker)};
+    picker.hwndOwner = owner;
+    picker.lpstrFilter = L"Приложения и ярлыки (*.exe;*.lnk)\0*.exe;*.lnk\0\0";
+    picker.lpstrInitialDir = desktop;
+    picker.lpstrFile = buffer.data();
+    picker.nMaxFile = static_cast<DWORD>(buffer.size());
+    picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_NODEREFERENCELINKS;
+    const bool selected = GetOpenFileNameW(&picker) != FALSE;
+    CoTaskMemFree(desktop);
+    if (selected) return std::filesystem::path(buffer.data());
+    return {};
+}
+void addShortcut(Panel& panel, HWND owner) {
+    if (const auto path = chooseShortcut(owner)) importShortcut(panel, owner, *path);
+}
+void saveShortcutFromField(Panel& panel) {
+    HWND field = GetDlgItem(panel.window, ShortcutPath);
+    std::wstring path(static_cast<size_t>(GetWindowTextLengthW(field)) + 1, L'\0');
+    path.resize(GetWindowTextW(field, path.data(), static_cast<int>(path.size())));
+    const auto first = path.find_first_not_of(L" \t\"");
+    if (first == std::wstring::npos) {
+        alert(panel.window, L"Укажите путь к EXE-файлу или ярлыку.");
+        return;
+    }
+    path = path.substr(first, path.find_last_not_of(L" \t\"") - first + 1);
+    if (importShortcut(panel, panel.window, path)) {
+        SetWindowTextW(field, L"");
+        panel.notice = L"Ярлык добавлен на второй стол.";
+        panel.noticeUntil = GetTickCount64() + 5000;
+        refresh(panel);
+    }
+}
+void openShortcut(Panel& panel, HWND owner, int item) {
+    if (item == 0) { addShortcut(panel, owner); return; }
+    if (item < 1 || static_cast<size_t>(item) > panel.shortcuts.size()) return;
+    const auto target = readShortcut(panel.shortcuts[item - 1]);
+    if (!target) { alert(owner, L"Не удалось прочитать ярлык приложения."); return; }
+    launch(panel, target->executable, target->arguments, target->directory);
+}
+void removeShortcut(Panel& panel, HWND owner, size_t index) {
+    if (index >= panel.shortcuts.size()) return;
+    const auto path = panel.shortcuts[index];
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    if (error) alert(owner, L"Не удалось удалить ярлык.", static_cast<DWORD>(error.value()));
+    else {
+        ++shortcutRevision;
+        panel.notice = L"Ярлык удалён.";
+        panel.noticeUntil = GetTickCount64() + 5000;
+    }
+    refreshShortcuts(panel);
+}
+void shortcutMenu(Panel& panel, HWND owner, int item) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"Добавить ярлык с основного стола");
+    if (item > 0 && static_cast<size_t>(item) <= panel.shortcuts.size()) {
+        AppendMenuW(menu, MF_STRING, 2, L"Запустить");
+        AppendMenuW(menu, MF_STRING, 3, L"Удалить ярлык");
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, owner, nullptr);
+    DestroyMenu(menu);
+    if (action == 1) addShortcut(panel, owner);
+    else if (action == 2) openShortcut(panel, owner, item);
+    else if (action == 3) removeShortcut(panel, owner, static_cast<size_t>(item - 1));
+}
 BOOL CALLBACK monitorProc(HMONITOR, HDC, LPRECT rect, LPARAM data) {
     auto& panel = *reinterpret_cast<Panel*>(data);
     HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, backgroundClass, nullptr,
@@ -990,6 +1250,24 @@ BOOL CALLBACK monitorProc(HMONITOR, HDC, LPRECT rect, LPARAM data) {
         nullptr, nullptr, instance, &panel);
     if (window) {
         panel.backgrounds.push_back(window);
+        if (!configPath.empty() && !panel.shortcutList && rect->left == 0 && rect->top == 0) {
+            const int dpi = static_cast<int>(GetDpiForWindow(window));
+            panel.shortcutList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE |
+                LVS_ICON | LVS_ALIGNLEFT | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS,
+                0, 0, rect->right - rect->left, std::max(1L, rect->bottom - rect->top - MulDiv(64, dpi, 96)),
+                window, nullptr, instance, nullptr);
+            if (panel.shortcutList) {
+                const int size = MulDiv(48, dpi, 96);
+                panel.shortcutIcons = ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, 8, 8);
+                ListView_SetImageList(panel.shortcutList, panel.shortcutIcons, LVSIL_NORMAL);
+                ListView_SetBkColor(panel.shortcutList, bg);
+                ListView_SetTextBkColor(panel.shortcutList, bg);
+                ListView_SetTextColor(panel.shortcutList, fg);
+                ListView_SetIconSpacing(panel.shortcutList, MulDiv(112, dpi, 96), MulDiv(96, dpi, 96));
+                SetWindowTheme(panel.shortcutList, L"DarkMode_Explorer", nullptr);
+                refreshShortcuts(panel);
+            }
+        }
         SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
     }
@@ -1075,6 +1353,7 @@ void pollToggle(Panel& panel) {
 }
 void tick(Panel& panel) {
     pollToggle(panel);
+    if (panel.shortcutRevision != shortcutRevision.load()) refreshShortcuts(panel);
     if (panel.alternate) {
         {
             std::lock_guard lock(stateMutex);
@@ -1132,6 +1411,15 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case Launch: launch(*panel); break;
         case Save: applyKey(*panel); break;
         case TraySetting: toggleTray(*panel); break;
+        case BrowseShortcut:
+            if (const auto path = chooseShortcut(window)) SetDlgItemTextW(window, ShortcutPath, path->c_str());
+            break;
+        case SaveShortcut: saveShortcutFromField(*panel); break;
+        case DeleteShortcut: {
+            const auto index = SendDlgItemMessageW(window, SavedShortcuts, CB_GETCURSEL, 0, 0);
+            if (index >= 0) removeShortcut(*panel, window, static_cast<size_t>(index));
+            break;
+        }
         case Show: ShowWindow(window, SW_RESTORE); SetForegroundWindow(window); break;
         case Exit:
             if (closeWorkspaceApplications(*panel)) DestroyWindow(window);
@@ -1219,9 +1507,28 @@ LRESULT CALLBACK backgroundProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
         auto panel = reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(panel));
     }
+    auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (panel && message == WM_NOTIFY) {
+        auto* header = reinterpret_cast<NMHDR*>(lp);
+        if (header->hwndFrom == panel->shortcutList) {
+            auto* action = reinterpret_cast<NMITEMACTIVATE*>(lp);
+            if (header->code == NM_DBLCLK) { openShortcut(*panel, window, action->iItem); return 0; }
+            if (header->code == NM_RCLICK) { shortcutMenu(*panel, window, action->iItem); return 0; }
+            if (header->code == NM_CLICK && action->iItem == -1) {
+                SendMessageW(window, WM_LBUTTONUP, 0, 0);
+                return 0;
+            }
+        }
+    }
+    if (panel && message == WM_DESTROY && panel->shortcutList && GetParent(panel->shortcutList) == window) {
+        DestroyWindow(panel->shortcutList);
+        panel->shortcutList = nullptr;
+        if (panel->shortcutIcons) ImageList_Destroy(panel->shortcutIcons);
+        panel->shortcutIcons = nullptr;
+    }
+    if (panel && message == WM_RBUTTONUP) { shortcutMenu(*panel, window, -1); return 0; }
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (message == WM_LBUTTONUP) {
-        auto panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (panel && panel->window) {
             ShowWindow(panel->window, SW_RESTORE);
             SetWindowPos(panel->window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -1236,7 +1543,7 @@ HWND makePanel(Panel& panel) {
     const DWORD extendedStyle = WS_EX_TOOLWINDOW;
     UINT dpi = GetDpiForSystem();
     RECT rect{0, 0, MulDiv(540, static_cast<int>(dpi), 96),
-        MulDiv(panel.alternate ? 268 : 528, static_cast<int>(dpi), 96)};
+        MulDiv(panel.alternate ? 268 : 670, static_cast<int>(dpi), 96)};
     AdjustWindowRectExForDpi(&rect, style, FALSE, extendedStyle, dpi);
     HWND window = CreateWindowExW(extendedStyle, panelClass, L"HideDesktop", style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, &panel);
@@ -1266,6 +1573,7 @@ void workspaceThread(Key key) {
     Panel panel{};
     panel.alternate = true;
     if (!error && !SetThreadDesktop(desktop)) error = GetLastError();
+    const HRESULT com = error ? E_FAIL : CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (!error) {
         backgrounds(panel);
         if (!makePanel(panel)) error = GetLastError();
@@ -1318,6 +1626,7 @@ void workspaceThread(Key key) {
         emergency.request_stop();
         emergency.join();
     }
+    if (SUCCEEDED(com)) CoUninitialize();
     if (!stopping) returning();
     running = false;
 }
@@ -1860,6 +2169,115 @@ bool testScreenshotShortcut() {
     const UINT released = SendInput(4, keys, sizeof(INPUT));
     return pressed == 4 && released == 4;
 }
+int testShortcutUi(HINSTANCE module, const std::filesystem::path& root, bool importing) {
+    instance = module;
+    selfTest = true;
+    configPath = root / L"config.json";
+    desktopName = L"HideDesktop.ShortcutUiTest";
+    qualifiedName = L"WinSta0\\HideDesktop.ShortcutUiTest";
+    std::ofstream log(root / (importing ? L"import.log" : L"restart.log"));
+    primary = CreateDesktopW(L"HideDesktop.ShortcutUiTest.Primary", nullptr, nullptr, 0, desktopAccess, nullptr);
+    workspace = CreateDesktopW(desktopName, nullptr, nullptr, 0, desktopAccess, nullptr);
+    if (!primary || !workspace) return 2;
+    bool passed = false;
+    std::thread test([&] {
+        if (!SetThreadDesktop(workspace)) return;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
+        InitCommonControlsEx(&controls);
+        backgroundBrush = CreateSolidBrush(bg);
+        surfaceBrush = CreateSolidBrush(surface);
+        icon = LoadIconW(nullptr, IDI_APPLICATION);
+        WNDCLASSW cls{};
+        cls.hInstance = module;
+        cls.lpfnWndProc = backgroundProc;
+        cls.lpszClassName = backgroundClass;
+        cls.hbrBackground = backgroundBrush;
+        RegisterClassW(&cls);
+        cls.lpfnWndProc = panelProc;
+        cls.lpszClassName = panelClass;
+        RegisterClassW(&cls);
+        Panel panel{};
+        panel.alternate = true;
+        backgrounds(panel);
+        running = true;
+        bool stored = panel.shortcutList != nullptr;
+        if (stored && importing) {
+            Panel settings{};
+            const HWND window = makePanel(settings);
+            stored = window != nullptr;
+            if (stored) {
+                wchar_t system[32768]{};
+                GetSystemDirectoryW(system, static_cast<UINT>(std::size(system)));
+                const auto executable = std::filesystem::path(system) / L"charmap.exe";
+                SetDlgItemTextW(window, ShortcutPath, executable.c_str());
+                SendMessageW(window, WM_COMMAND, SaveShortcut, 0);
+                const auto generated = readShortcut(shortcutFolder() / L"charmap.lnk");
+                const bool exeAdded = generated && !_wcsicmp(generated->executable.c_str(), executable.c_str());
+                log << "EXE added from main settings: " << exeAdded << "\n";
+                std::error_code error;
+                refreshShortcuts(panel);
+                SendDlgItemMessageW(window, SavedShortcuts, CB_SETCURSEL, 0, 0);
+                SendMessageW(window, WM_COMMAND, DeleteShortcut, 0);
+                const bool deletionChanged = panel.shortcutRevision != shortcutRevision.load();
+                refreshShortcuts(panel);
+                const bool removed = deletionChanged && panel.shortcuts.empty() &&
+                    ListView_GetItemCount(panel.shortcutList) == 1 &&
+                    !std::filesystem::exists(shortcutFolder() / L"charmap.lnk", error);
+                log << "Deleted shortcut removed from storage and workspace: " << removed << "\n";
+                SetDlgItemTextW(window, ShortcutPath, (root / L"Probe.lnk").c_str());
+                SendMessageW(window, WM_COMMAND, SaveShortcut, 0);
+                const bool listChanged = panel.shortcutRevision != shortcutRevision.load();
+                if (listChanged) refreshShortcuts(panel);
+                log << "Existing workspace received updated shortcuts: " << listChanged << "\n";
+                stored = exeAdded && removed && listChanged && std::filesystem::exists(shortcutFolder() / L"Probe.lnk", error);
+                DestroyWindow(window);
+            }
+        }
+        const bool loaded = stored && panel.shortcuts.size() == 1 &&
+            ListView_GetItemCount(panel.shortcutList) == 2;
+        log << "Shortcut present in list: " << loaded << "\n";
+        bool launched = false;
+        bool singleClickIdle = false;
+        RECT bounds{};
+        if (loaded && ListView_GetItemRect(panel.shortcutList, 1, &bounds, LVIR_ICON)) {
+            const LPARAM point = MAKELPARAM((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+            auto pump = [] {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            };
+            PostMessageW(panel.shortcutList, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            PostMessageW(panel.shortcutList, WM_LBUTTONUP, 0, point);
+            pump();
+            singleClickIdle = processes.empty();
+            PostMessageW(panel.shortcutList, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            PostMessageW(panel.shortcutList, WM_LBUTTONUP, 0, point);
+            PostMessageW(panel.shortcutList, WM_LBUTTONDBLCLK, MK_LBUTTON, point);
+            PostMessageW(panel.shortcutList, WM_LBUTTONUP, 0, point);
+            pump();
+            DWORD exitCode = 1;
+            launched = processes.size() == 1 && WaitForSingleObject(processes.front(), 5000) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(processes.front(), &exitCode) && exitCode == 0;
+        }
+        log << "Single click did not launch: " << singleClickIdle << "\n";
+        log << "Double-click launched probe on target desktop: " << launched << "\n";
+        passed = loaded && singleClickIdle && launched;
+        for (HWND window : panel.backgrounds) DestroyWindow(window);
+        for (HANDLE process : processes) CloseHandle(process);
+        for (const auto& record : launchRecords) CloseHandle(record.process);
+        DeleteObject(backgroundBrush);
+        DeleteObject(surfaceBrush);
+        if (SUCCEEDED(com)) CoUninitialize();
+    });
+    test.join();
+    CloseDesktop(workspace);
+    CloseDesktop(primary);
+    log << "Result: " << (passed ? 0 : 2) << "\n";
+    return passed ? 0 : 2;
+}
 int testWorkspaceUi(HINSTANCE module) {
     instance = module;
     selfTest = true;
@@ -1896,6 +2314,8 @@ int testWorkspaceUi(HINSTANCE module) {
         std::wstring path(32768, L'\0');
         path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
         const std::filesystem::path executable(path);
+        const bool shortcutPassed = testShortcut(executable);
+        log << "Shortcut target, arguments and directory restored: " << shortcutPassed << "\n";
         const std::wstring command = L"\"" + path + L"\" --single-instance-probe Local\\HideDesktop.UiTest." + suffix;
         const LaunchAttempt app = startOnWorkspace(executable, command, qualified);
         if (!app.process) return;
@@ -2046,7 +2466,7 @@ int testWorkspaceUi(HINSTANCE module) {
             << "Screenshot shortcut message routing: " << screenshotShortcut << "\n"
             << "Keyboard language indicator displayed: " << languageShown << "\n"
             << "Floating language overlays hidden: " << languageOverlayHidden << "\n";
-        passed = monitorCount && bars == monitorCount && listed && overlay && moved &&
+        passed = shortcutPassed && monitorCount && bars == monitorCount && listed && overlay && moved &&
             sourceClosed && targetWindow && (!visualTestRun ||
                 (fullscreenHidden && fullscreenRestored && screenshotSaved && screenshotShortcut &&
                     languageShown && languageOverlayHidden));
@@ -2081,6 +2501,12 @@ int testWorkspaceUi(HINSTANCE module) {
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (args && argc == 4 && wcscmp(args[1], L"--shortcut-ui-test") == 0) {
+        const std::filesystem::path root(args[2]);
+        const bool importing = wcscmp(args[3], L"import") == 0;
+        LocalFree(args);
+        return testShortcutUi(module, root, importing);
+    }
     if (args && argc == 2 && wcscmp(args[1], L"--workspace-ui-self-test") == 0) {
         LocalFree(args);
         return testWorkspaceUi(module);

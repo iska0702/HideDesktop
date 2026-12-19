@@ -69,6 +69,8 @@ Closing the main settings window keeps the controller running. Double-click the 
 
 ### Secondary taskbar and returning applications
 
+In the main settings window, enter a path to an `.exe` or `.lnk` file, or use **Browse** (`Обзор`), and select **Add** (`Добавить`). You can also double-click **Add shortcut** (`Добавить ярлык`) on the secondary desktop to select a file. Double-click an imported icon to launch its EXE with the shortcut arguments and working directory. To remove an imported shortcut, select it in the main settings dropdown and choose **Delete shortcut** (`Удалить ярлык`), or right-click its icon on the secondary desktop. Imported shortcuts are stored in `%LOCALAPPDATA%\HideDesktop\Shortcuts` and survive controller restarts. Shortcuts targeting ordinary EXE applications are supported.
+
 The secondary workspace has its own dark taskbar at the bottom of each monitor. It lists application windows on that monitor, restores or minimizes them when clicked, and includes launcher, settings, clock, and primary-desktop controls. Additional windows are available from the overflow menu. The taskbar hides automatically when a foreground application fills its monitor and returns when it leaves fullscreen. The keyboard-language button displays the active layout and offers available languages; supported floating language indicators are suppressed on the secondary desktop.
 
 ### Screenshots
