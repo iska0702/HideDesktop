@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(HideDesktop VERSION 1.6.0 LANGUAGES CXX RC)
+project(HideDesktop VERSION 1.7.0 LANGUAGES CXX RC)
 add_executable(HideDesktop WIN32 src/main.cpp src/workspace_audio.cpp src/browser_launch.cpp src/workspace_taskbar.cpp src/workspace_overlay.cpp src/workspace_screenshot.cpp src/app.rc)
 target_compile_features(HideDesktop PRIVATE cxx_std_20)
 set_target_properties(HideDesktop PROPERTIES CXX_EXTENSIONS OFF)

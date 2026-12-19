@@ -37,6 +37,7 @@ constexpr DWORD desktopAccess = DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU |
     DESKTOP_SWITCHDESKTOP | DESKTOP_HOOKCONTROL;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT screenshotMessage = WM_APP + 2;
+constexpr UINT cycleWindowMessage = WM_APP + 3;
 constexpr int screenshotHotkeyId = 3;
 constexpr wchar_t settingsEventName[] = L"Local\\HideDesktop.ShowSettings";
 enum ControlId { CreateSpace = 100, RemoveSpace, SwitchSpace, Launch, Save, HotkeyField, Exit, Show, TraySetting,
@@ -56,6 +57,7 @@ struct Panel {
     int registeredId = 0;
     bool screenshotRegistered = false;
     bool toggleDown = false;
+    bool workspaceWasActive = false;
     Key current{};
     std::wstring notice;
     ULONGLONG noticeUntil = 0;
@@ -167,7 +169,8 @@ bool valid(Key key) {
     constexpr UINT mods = MOD_CONTROL | MOD_SHIFT | MOD_ALT;
     return key.modifiers && !(key.modifiers & ~mods) && key.vk && key.vk <= 255 &&
         key.vk != VK_F12 && key.vk != VK_SNAPSHOT && key.vk != VK_SHIFT && key.vk != VK_CONTROL &&
-        key.vk != VK_MENU && !(key.vk == VK_F11 && key.modifiers == (MOD_CONTROL | MOD_ALT | MOD_SHIFT));
+        key.vk != VK_MENU && !(key.vk == VK_TAB && (key.modifiers == MOD_ALT || key.modifiers == (MOD_ALT | MOD_SHIFT))) &&
+        !(key.vk == VK_F11 && key.modifiers == (MOD_CONTROL | MOD_ALT | MOD_SHIFT));
 }
 Key loadConfig() {
     PWSTR folder = nullptr;
@@ -245,6 +248,7 @@ DWORD startEmergencyMonitor(HDESK desktop, HWND panelWindow, bool screenshotRegi
             ready.set_value(ERROR_SUCCESS);
             bool handled = false;
             bool screenshotHeld = false;
+            bool altTabHeld = false, cycling = false;
             while (!stop.stop_requested()) {
                 if (WaitForSingleObject(timer, intervalMs * 2) == WAIT_FAILED) Sleep(intervalMs);
                 const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -260,6 +264,24 @@ DWORD startEmergencyMonitor(HDESK desktop, HWND panelWindow, bool screenshotRegi
                 if (screenshot && !screenshotHeld)
                     PostMessageW(panelWindow, screenshotMessage, 0, 0);
                 screenshotHeld = screenshot;
+                const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                const bool tab = alt && (GetAsyncKeyState(VK_TAB) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_LWIN) & 0x8000) && !(GetAsyncKeyState(VK_RWIN) & 0x8000);
+                if (tab && !altTabHeld) {
+                    PostMessageW(panelWindow, cycleWindowMessage,
+                        (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2 : 1, 0);
+                    cycling = true;
+                }
+                if (cycling && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+                    PostMessageW(panelWindow, cycleWindowMessage, 3, 0);
+                    cycling = false;
+                }
+                if (!alt && cycling) {
+                    PostMessageW(panelWindow, cycleWindowMessage, 0, 0);
+                    cycling = false;
+                }
+                altTabHeld = tab;
             }
             CancelWaitableTimer(timer);
             CloseHandle(timer);
@@ -1355,6 +1377,14 @@ void tick(Panel& panel) {
     pollToggle(panel);
     if (panel.shortcutRevision != shortcutRevision.load()) refreshShortcuts(panel);
     if (panel.alternate) {
+        if (panel.taskbars) {
+            const bool active = !_wcsicmp(inputName().c_str(), desktopName);
+            if (active) {
+                if (!panel.workspaceWasActive) panel.taskbars->restoreForeground();
+                panel.taskbars->rememberForeground();
+            } else if (panel.workspaceWasActive) panel.taskbars->endWindowCycle(false);
+            panel.workspaceWasActive = active;
+        }
         {
             std::lock_guard lock(stateMutex);
             if (pending) {
@@ -1399,6 +1429,13 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return SetTimer(window, 1, 50, nullptr) ? 0 : -1;
     case WM_TIMER: tick(*panel); return 0;
     case screenshotMessage: captureScreenshot(*panel); return 0;
+    case cycleWindowMessage:
+        if (panel->alternate && panel->taskbars) {
+            if (!wp) panel->taskbars->endWindowCycle(!_wcsicmp(inputName().c_str(), desktopName));
+            else if (wp == 3) panel->taskbars->endWindowCycle(false);
+            else if (!_wcsicmp(inputName().c_str(), desktopName)) panel->taskbars->cycleWindow(wp == 2);
+        }
+        return 0;
     case WM_HOTKEY:
         if (panel->alternate && wp == screenshotHotkeyId) captureScreenshot(*panel);
         else if (panel->registeredId && static_cast<int>(wp) == panel->registeredId) keyboardToggle(*panel);
@@ -1605,6 +1642,7 @@ void workspaceThread(Key key) {
                         if (IsWindow(panel.window)) moveToPrimary(panel, window, pid);
                     });
                 panel.taskbars->rebuild();
+                panel.taskbars->setControlPanel(panel.window);
                 ShowWindow(panel.window, SW_SHOW);
             }
         }
@@ -2358,6 +2396,7 @@ int testWorkspaceUi(HINSTANCE module) {
         bool visualTestRun = false, fullscreenHidden = false, fullscreenRestored = false;
         bool screenshotSaved = false, screenshotShortcut = false,
             languageShown = false, languageOverlayHidden = false;
+        bool windowCyclePassed = false, foregroundRestored = false, panelOnlyCycle = false;
         const bool overlay = appWindow && testWorkspaceOverlay(instance, app.pid, log, [&] {
             pump();
             // Only preview on the standard desktop, with an independent
@@ -2428,6 +2467,90 @@ int testWorkspaceUi(HINSTANCE module) {
                     if (keyboard.joinable()) { keyboard.request_stop(); keyboard.join(); }
                     if (registered) UnregisterHotKey(receiver, screenshotHotkeyId);
                     if (receiver) DestroyWindow(receiver);
+                    const auto secondCommand = L"\"" + path + L"\" --single-instance-probe Local\\HideDesktop.UiCycle." + suffix;
+                    const auto second = startOnWorkspace(executable, secondCommand, qualified);
+                    HWND secondWindow = nullptr;
+                    if (second.process) {
+                        for (int i = 0; i < 40 && !secondWindow; ++i) {
+                            for (const auto& candidate : applicationWindows(workspace)) {
+                                if (candidate.pid == second.pid) { secondWindow = candidate.window; break; }
+                            }
+                            pump(); Sleep(50);
+                        }
+                        if (secondWindow) {
+                            SetForegroundWindow(appWindow);
+                            panel.taskbars->rememberForeground();
+                            const auto waitForeground = [&](HWND expected) {
+                                for (int i = 0; i < 20; ++i) {
+                                    if (GetForegroundWindow() == expected) return true;
+                                    pump(); Sleep(50);
+                                }
+                                return false;
+                            };
+                            log << "Foreground before cycling: " << (GetForegroundWindow() == appWindow) << "\n";
+                            const bool forwardRequested = panel.taskbars->cycleWindow(false) &&
+                                panel.taskbars->switcherVisible() && panel.taskbars->cycleWindowCount() == 2 &&
+                                GetForegroundWindow() == appWindow;
+                            const bool switched = panel.taskbars->endWindowCycle() && waitForeground(secondWindow);
+                            const bool reverseRequested = panel.taskbars->cycleWindow(true) &&
+                                panel.taskbars->switcherVisible() && GetForegroundWindow() == secondWindow;
+                            const bool reversed = panel.taskbars->endWindowCycle() && waitForeground(appWindow);
+                            log << "Cycle requests accepted: " << forwardRequested << ", " << reverseRequested << "\n";
+                            log << "Cycle forward: " << switched << "\nCycle backward: " << reversed << "\n";
+                            windowCyclePassed = forwardRequested && reverseRequested && switched && reversed;
+                            panel.taskbars->rememberForeground();
+                            if (SwitchDesktop(original) && SwitchDesktop(workspace)) {
+                                SetForegroundWindow(secondWindow);
+                                panel.taskbars->restoreForeground();
+                                RECT bounds{};
+                                foregroundRestored = GetForegroundWindow() == appWindow && GetWindowRect(appWindow, &bounds) &&
+                                    EqualRect(&bounds, &monitor.rcMonitor);
+                            }
+                            WNDCLASSW testPanelClass{};
+                            testPanelClass.hInstance = module;
+                            testPanelClass.lpfnWndProc = DefWindowProcW;
+                            testPanelClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+                            testPanelClass.lpszClassName = L"HideDesktop.TestSwitcherPanel";
+                            RegisterClassW(&testPanelClass);
+                            HWND testPanel = CreateWindowExW(WS_EX_TOOLWINDOW, testPanelClass.lpszClassName, L"Второе пространство",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 50, 50, 360, 180,
+                                nullptr, nullptr, module, nullptr);
+                            if (testPanel) {
+                                panel.taskbars->setControlPanel(testPanel);
+                                ShowWindow(appWindow, SW_SHOW);
+                                ShowWindow(secondWindow, SW_SHOW);
+                                for (int i = 0; i < 6; ++i) { pump(); Sleep(50); }
+                                log << "Foreground before panel-only selection: " <<
+                                    (GetForegroundWindow() == testPanel ? "panel" : GetForegroundWindow() == appWindow ? "app" :
+                                        GetForegroundWindow() == secondWindow ? "second" : GetForegroundWindow() ? "other" : "none") << "\n";
+                                const bool allShown = panel.taskbars->cycleWindow(false);
+                                const size_t allCount = panel.taskbars->cycleWindowCount();
+                                const bool allWindows = allShown && allCount == 3 && panel.taskbars->switcherVisible();
+                                log << "Switcher item count with two apps and panel: " << allCount << "\n";
+                                for (int i = 0; i < 6; ++i) { pump(); Sleep(50); }
+                                captureTestDesktop(L"HideDesktop-switcher-test.bmp");
+                                panel.taskbars->endWindowCycle(false);
+                                ShowWindow(appWindow, SW_HIDE);
+                                ShowWindow(secondWindow, SW_HIDE);
+                                for (int i = 0; i < 6; ++i) { pump(); Sleep(50); }
+                                const bool panelShown = panel.taskbars->cycleWindow(false);
+                                const size_t panelCount = panel.taskbars->cycleWindowCount();
+                                const bool panelSelected = panel.taskbars->endWindowCycle();
+                                const bool panelFocused = waitForeground(testPanel);
+                                log << "All windows in switcher: " << allWindows << "\n"
+                                    << "Panel-only switcher shown/count/selected/focused: " << panelShown << "/" <<
+                                        panelCount << "/" << panelSelected << "/" << panelFocused << "\n";
+                                panelOnlyCycle = allWindows && panelShown && panelCount == 1 && panelSelected && panelFocused;
+                                ShowWindow(appWindow, SW_SHOW);
+                                ShowWindow(secondWindow, SW_SHOW);
+                                panel.taskbars->setControlPanel(nullptr);
+                                DestroyWindow(testPanel);
+                            }
+                            PostMessageW(secondWindow, WM_CLOSE, 0, 0);
+                        }
+                        if (WaitForSingleObject(second.process, 2000) == WAIT_TIMEOUT) TerminateProcess(second.process, ERROR_CANCELLED);
+                        CloseHandle(second.process);
+                    }
                     SetWindowLongPtrW(appWindow, GWL_STYLE, style);
                     SetWindowPos(appWindow, HWND_TOP, prior.left, prior.top,
                         prior.right - prior.left, prior.bottom - prior.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
@@ -2466,10 +2589,13 @@ int testWorkspaceUi(HINSTANCE module) {
             << "Screenshot shortcut message routing: " << screenshotShortcut << "\n"
             << "Keyboard language indicator displayed: " << languageShown << "\n"
             << "Floating language overlays hidden: " << languageOverlayHidden << "\n";
+        log << "Window cycling in both directions: " << windowCyclePassed << "\n"
+            << "Fullscreen foreground and bounds restored: " << foregroundRestored << "\n"
+            << "Control panel included and selectable with no open apps: " << panelOnlyCycle << "\n";
         passed = shortcutPassed && monitorCount && bars == monitorCount && listed && overlay && moved &&
             sourceClosed && targetWindow && (!visualTestRun ||
                 (fullscreenHidden && fullscreenRestored && screenshotSaved && screenshotShortcut &&
-                    languageShown && languageOverlayHidden));
+                    languageShown && languageOverlayHidden && windowCyclePassed && foregroundRestored && panelOnlyCycle));
         // Only close the test probe processes. Other user desktops have
         // different handles and are never enumerated for cleanup.
         for (HDESK desktop : {primary, workspace})

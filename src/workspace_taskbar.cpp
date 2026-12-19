@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 namespace {
 constexpr wchar_t className[] = L"HideDesktop.WorkspaceTaskbar";
@@ -33,7 +34,7 @@ std::vector<WindowEntry> monitorWindows(HMONITOR monitor) {
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
         if (!pid || pid == GetCurrentProcessId() || !IsWindowVisible(window) ||
-            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != state.monitor) return TRUE;
+            (state.monitor && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != state.monitor)) return TRUE;
         const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         if (style & WS_EX_TOOLWINDOW) return TRUE;
         HWND owner = GetWindow(window, GW_OWNER);
@@ -108,10 +109,28 @@ std::wstring languageLabel(HKL layout) {
     return name;
 }
 
-void activate(const WindowEntry& entry) {
-    if (!validWindow(entry)) return;
+bool activate(const WindowEntry& entry) {
+    if (!validWindow(entry)) return false;
     ShowWindow(entry.window, IsIconic(entry.window) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(entry.window);
+    if (GetForegroundWindow() == entry.window || SetForegroundWindow(entry.window)) return true;
+    if (GetWindowThreadProcessId(entry.window, nullptr) == GetCurrentThreadId()) {
+        SetWindowPos(entry.window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        BringWindowToTop(entry.window);
+        SetActiveWindow(entry.window);
+        if (GetForegroundWindow() == entry.window || SetForegroundWindow(entry.window)) return true;
+    }
+    // A desktop without Explorer has no shell process to transfer focus.
+    // Briefly share the active window's input queue on this desktop.
+    const HWND active = GetForegroundWindow();
+    if (!onWorkspace(active) || !onWorkspace(entry.window)) return false;
+    const DWORD foregroundThread = GetWindowThreadProcessId(active, nullptr);
+    const DWORD currentThread = GetCurrentThreadId();
+    if (!foregroundThread || foregroundThread == currentThread ||
+        !AttachThreadInput(currentThread, foregroundThread, TRUE)) return false;
+    BringWindowToTop(entry.window);
+    const bool focused = SetForegroundWindow(entry.window) != FALSE || GetForegroundWindow() == entry.window;
+    AttachThreadInput(currentThread, foregroundThread, FALSE);
+    return focused;
 }
 
 void fill(HDC dc, const RECT& rect, COLORREF color) {
@@ -410,12 +429,157 @@ struct WorkspaceTaskbars::State {
     Action launch, settings, returnPrimary, toggleOverlay, screenshot;
     WindowAction move;
     std::vector<std::unique_ptr<Bar>> bars;
+    WindowEntry lastForeground{};
+    std::vector<WindowEntry> cycle;
+    size_t cycleIndex = 0;
+    HWND controlPanel = nullptr, switcher = nullptr;
+    HFONT switcherFont = nullptr;
+    std::vector<HTHUMBNAIL> thumbnails;
+    size_t firstTile = 0, tileCount = 0, columns = 1;
+    int tileWidth = 220, tileHeight = 144, tileGap = 12, margin = 20, header = 42;
 
     State(HINSTANCE instance, Action launch, Action settings, Action returnPrimary, Action toggleOverlay, Action screenshot,
             WindowAction move)
         : instance(instance), launch(std::move(launch)), settings(std::move(settings)),
           returnPrimary(std::move(returnPrimary)), toggleOverlay(std::move(toggleOverlay)),
           screenshot(std::move(screenshot)), move(std::move(move)) {}
+
+    ~State() { closeSwitcher(); }
+
+    RECT tileRect(size_t offset) const {
+        const int x = margin + static_cast<int>(offset % columns) * (tileWidth + tileGap);
+        const int y = header + static_cast<int>(offset / columns) * (tileHeight + tileGap);
+        return {x, y, x + tileWidth, y + tileHeight};
+    }
+    void closeSwitcher() {
+        for (auto thumbnail : thumbnails) if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+        thumbnails.clear();
+        if (switcher) DestroyWindow(switcher);
+        switcher = nullptr;
+        if (switcherFont) DeleteObject(switcherFont);
+        switcherFont = nullptr;
+    }
+    static LRESULT CALLBACK switcherProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            SetWindowLongPtrW(window, GWLP_USERDATA,
+                reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+        }
+        auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (state && message == WM_PAINT) {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(window, &paint);
+            RECT client{};
+            GetClientRect(window, &client);
+            fill(dc, client, background);
+            const auto oldFont = SelectObject(dc, state->switcherFont);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, textColor);
+            RECT heading{state->margin, 0, client.right - state->margin, state->header};
+            const std::wstring label = L"Открытые окна  " + std::to_wstring(state->cycleIndex + 1) + L" / " +
+                std::to_wstring(state->cycle.size());
+            DrawTextW(dc, label.c_str(), -1, &heading, DT_SINGLELINE | DT_VCENTER);
+            for (size_t i = 0; i < state->tileCount; ++i) {
+                const size_t index = state->firstTile + i;
+                const auto& entry = state->cycle[index];
+                RECT tile = state->tileRect(i);
+                fill(dc, tile, index == state->cycleIndex ? accentColor : buttonColor);
+                InflateRect(&tile, -3, -3);
+                fill(dc, tile, index == state->cycleIndex ? activeColor : buttonColor);
+                if (i >= state->thumbnails.size() || !state->thumbnails[i]) {
+                    HICON icon = reinterpret_cast<HICON>(GetClassLongPtrW(entry.window, GCLP_HICON));
+                    if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
+                    DrawIconEx(dc, (tile.left + tile.right - 32) / 2, (tile.top + tile.bottom - 56) / 2,
+                        icon, 32, 32, 0, nullptr, DI_NORMAL);
+                }
+                RECT title{tile.left + 8, tile.bottom - 27, tile.right - 8, tile.bottom};
+                DrawTextW(dc, entry.title.c_str(), -1, &title, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+            }
+            SelectObject(dc, oldFont);
+            EndPaint(window, &paint);
+            return 0;
+        }
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        return DefWindowProcW(window, message, wp, lp);
+    }
+    bool showSwitcher() {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
+        if (!switcher) {
+            WNDCLASSW cls{};
+            cls.hInstance = instance;
+            cls.lpfnWndProc = switcherProc;
+            cls.lpszClassName = L"HideDesktop.WindowSwitcher";
+            cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            RegisterClassW(&cls);
+            switcher = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                cls.lpszClassName, L"Открытые окна", WS_POPUP, monitor.rcWork.left, monitor.rcWork.top,
+                1, 1, nullptr, nullptr, instance, this);
+            if (!switcher) return false;
+            const int dpi = static_cast<int>(GetDpiForWindow(switcher));
+            tileWidth = MulDiv(220, dpi, 96);
+            tileHeight = MulDiv(144, dpi, 96);
+            tileGap = MulDiv(12, dpi, 96);
+            margin = MulDiv(20, dpi, 96);
+            header = MulDiv(42, dpi, 96);
+            switcherFont = CreateFontW(-MulDiv(15, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            const DWORD rounded = 2;
+            DwmSetWindowAttribute(switcher, 33, &rounded, sizeof(rounded));
+        }
+        const int availableWidth = monitor.rcWork.right - monitor.rcWork.left;
+        const int availableHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+        tileWidth = std::min(tileWidth, std::max(1, availableWidth - 2 * margin));
+        tileHeight = std::min(tileHeight, std::max(1, availableHeight - header - margin));
+        columns = std::min(cycle.size(), static_cast<size_t>(std::clamp((availableWidth - 2 * margin + tileGap) /
+            (tileWidth + tileGap), 1, 4)));
+        const size_t rows = static_cast<size_t>(std::max(1, (availableHeight - header - margin + tileGap) / (tileHeight + tileGap)));
+        const size_t pageSize = columns * rows;
+        const size_t pageStart = (cycleIndex / pageSize) * pageSize;
+        const size_t count = std::min(pageSize, cycle.size() - pageStart);
+        const bool rebuildPreviews = thumbnails.empty() || pageStart != firstTile || count != tileCount;
+        firstTile = pageStart;
+        tileCount = count;
+        const int width = 2 * margin + static_cast<int>(columns) * (tileWidth + tileGap) - tileGap;
+        const int height = header + margin + static_cast<int>((count + columns - 1) / columns) * (tileHeight + tileGap) - tileGap;
+        SetWindowPos(switcher, HWND_TOPMOST, monitor.rcWork.left + (availableWidth - width) / 2,
+            monitor.rcWork.top + (availableHeight - height) / 2, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (rebuildPreviews) {
+            for (auto thumbnail : thumbnails) if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+            thumbnails.assign(count, nullptr);
+            for (size_t i = 0; i < count; ++i) {
+                HTHUMBNAIL thumbnail{};
+                if (FAILED(DwmRegisterThumbnail(switcher, cycle[firstTile + i].window, &thumbnail))) continue;
+                RECT destination = tileRect(i);
+                InflateRect(&destination, -8, -8);
+                destination.bottom -= 27;
+                SIZE size{};
+                if (SUCCEEDED(DwmQueryThumbnailSourceSize(thumbnail, &size)) && size.cx > 0 && size.cy > 0 &&
+                    destination.right > destination.left && destination.bottom > destination.top) {
+                    const int w = destination.right - destination.left, h = destination.bottom - destination.top;
+                    const double scale = std::min(static_cast<double>(w) / size.cx, static_cast<double>(h) / size.cy);
+                    const int scaledWidth = std::max(1, static_cast<int>(size.cx * scale));
+                    const int scaledHeight = std::max(1, static_cast<int>(size.cy * scale));
+                    destination.left += (w - scaledWidth) / 2;
+                    destination.top += (h - scaledHeight) / 2;
+                    destination.right = destination.left + scaledWidth;
+                    destination.bottom = destination.top + scaledHeight;
+                    DWM_THUMBNAIL_PROPERTIES properties{};
+                    properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+                    properties.rcDestination = destination;
+                    properties.fVisible = TRUE;
+                    if (SUCCEEDED(DwmUpdateThumbnailProperties(thumbnail, &properties))) {
+                        thumbnails[i] = thumbnail;
+                        continue;
+                    }
+                }
+                DwmUnregisterThumbnail(thumbnail);
+            }
+        }
+        InvalidateRect(switcher, nullptr, FALSE);
+        UpdateWindow(switcher);
+        return true;
+    }
 
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (message == WM_NCCREATE) {
@@ -499,6 +663,60 @@ bool WorkspaceTaskbars::requestMove(HWND window) {
     }
     return false;
 }
+void WorkspaceTaskbars::setControlPanel(HWND window) { state_->controlPanel = window; }
+void WorkspaceTaskbars::rememberForeground() {
+    const HWND active = GetForegroundWindow();
+    if (active && active == state_->controlPanel) {
+        state_->lastForeground = {active, GetCurrentProcessId(), L"Второе пространство"};
+        return;
+    }
+    if (active == state_->lastForeground.window && validWindow(state_->lastForeground)) return;
+    const auto windows = monitorWindows(nullptr);
+    const auto found = std::find_if(windows.begin(), windows.end(), [active](const WindowEntry& entry) {
+        return entry.window == active;
+    });
+    if (found != windows.end()) state_->lastForeground = *found;
+}
+void WorkspaceTaskbars::restoreForeground() {
+    const auto& entry = state_->lastForeground;
+    if (!validWindow(entry) || !onWorkspace(entry.window) || !IsWindowVisible(entry.window)) {
+        if (IsWindow(state_->controlPanel) && monitorWindows(nullptr).empty())
+            activate({state_->controlPanel, GetCurrentProcessId(), L"Второе пространство"});
+        return;
+    }
+    if (GetForegroundWindow() != entry.window || IsIconic(entry.window)) activate(entry);
+}
+bool WorkspaceTaskbars::cycleWindow(bool reverse) {
+    auto& windows = state_->cycle;
+    if (windows.empty()) {
+        windows = monitorWindows(nullptr);
+        if (IsWindow(state_->controlPanel)) windows.push_back({state_->controlPanel, GetCurrentProcessId(), L"Второе пространство"});
+        if (windows.empty()) return false;
+        const HWND active = GetForegroundWindow();
+        const auto found = std::find_if(windows.begin(), windows.end(), [active](const WindowEntry& entry) {
+            return entry.window == active;
+        });
+        state_->cycleIndex = found == windows.end() ? (reverse ? 0 : windows.size() - 1) :
+            static_cast<size_t>(found - windows.begin());
+    }
+    for (size_t i = 0; i < windows.size(); ++i) {
+        auto& index = state_->cycleIndex;
+        index = reverse ? (index + windows.size() - 1) % windows.size() : (index + 1) % windows.size();
+        if (!validWindow(windows[index]) || (!IsWindowVisible(windows[index].window) &&
+                windows[index].window != state_->controlPanel)) continue;
+        return state_->showSwitcher();
+    }
+    return false;
+}
+bool WorkspaceTaskbars::endWindowCycle(bool select) {
+    WindowEntry chosen{};
+    if (select && !state_->cycle.empty()) chosen = state_->cycle[state_->cycleIndex];
+    state_->closeSwitcher();
+    state_->cycle.clear();
+    return select && validWindow(chosen) && activate(chosen);
+}
+size_t WorkspaceTaskbars::cycleWindowCount() const { return state_->cycle.size(); }
+bool WorkspaceTaskbars::switcherVisible() const { return state_->switcher && IsWindowVisible(state_->switcher); }
 std::wstring WorkspaceTaskbars::inputLanguage() const {
     return state_->bars.empty() ? std::wstring{} : state_->bars.front()->language;
 }

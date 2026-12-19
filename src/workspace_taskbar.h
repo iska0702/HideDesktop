@@ -21,6 +21,13 @@ public:
     size_t visibleBars() const;
     bool listsWindow(HWND window) const;
     bool requestMove(HWND window);
+    void setControlPanel(HWND window);
+    void rememberForeground();
+    void restoreForeground();
+    bool cycleWindow(bool reverse);
+    bool endWindowCycle(bool select = true);
+    size_t cycleWindowCount() const;
+    bool switcherVisible() const;
     std::wstring inputLanguage() const;
     size_t visibleLanguageOverlays() const;
 

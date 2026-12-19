@@ -73,6 +73,8 @@ In the main settings window, enter a path to an `.exe` or `.lnk` file, or use **
 
 The secondary workspace has its own dark taskbar at the bottom of each monitor. It lists application windows on that monitor, restores or minimizes them when clicked, and includes launcher, settings, clock, and primary-desktop controls. Additional windows are available from the overflow menu. The taskbar hides automatically when a foreground application fills its monitor and returns when it leaves fullscreen. The keyboard-language button displays the active layout and offers available languages; supported floating language indicators are suppressed on the secondary desktop.
 
+Use Alt + Tab or Alt + Shift + Tab to open the window switcher and cycle through application windows in the secondary workspace. Hold Alt to view the window previews, then release it to activate the selected window. Esc cancels the selection. The secondary control panel is always available in the switcher, even when no apps are open. HideDesktop remembers the foreground application when leaving the workspace and attempts to restore its focus on return. For games that support borderless fullscreen, including recent Minecraft Java Edition versions, use borderless fullscreen to avoid display mode changes when switching Win32 desktops.
+
 ### Screenshots
 
 Press Print Screen or Ctrl + Alt + Shift + F11, or select **Screenshot** (`Снимок`) on the taskbar. HideDesktop captures the foreground application's monitor, saves a PNG in `Pictures\HideDesktop\Screenshots`, and copies the image to the clipboard. It uses DXGI Desktop Duplication with a GDI fallback. Protected content, exclusive fullscreen modes, and Windows keyboard access restrictions can affect capture and shortcut availability.
