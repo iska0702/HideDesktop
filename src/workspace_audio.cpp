@@ -144,8 +144,8 @@ struct WorkspaceAudio::State {
     State(DWORD controllerPid, const wchar_t* desktopName)
         : controllerPid(controllerPid), desktopName(desktopName) {
         initialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-        if (initialized) CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-            IID_PPV_ARGS(&enumerator));
+        if (initialized && FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                IID_PPV_ARGS(&enumerator)))) enumerator.Reset();
     }
     ~State() {
         restore();
@@ -247,8 +247,8 @@ int runSilentAudioProbe(const wchar_t* readyEvent, const wchar_t* stopEvent) {
         ComPtr<IAudioRenderClient> renderer;
         WAVEFORMATEX* format = nullptr;
         GUID session{};
-        CoCreateGuid(&session);
-        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        if (SUCCEEDED(CoCreateGuid(&session)) &&
+            SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                 IID_PPV_ARGS(&devices))) &&
             SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint)) &&
             SUCCEEDED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,

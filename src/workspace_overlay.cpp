@@ -202,7 +202,8 @@ RtssData readRtss(const WorkspaceWindows& windows, const wchar_t* mappingName = 
     if (header.appCount <= 4096 && mapping.arrayValid(header.appOffset, header.appEntrySize,
             header.appCount, sizeof(RtssApp))) {
         RtssApp best{};
-        const DWORD now = GetTickCount();
+        // RTSS stores tick timestamps as DWORDs. Unsigned subtraction handles wraparound.
+        const DWORD now = static_cast<DWORD>(GetTickCount64());
         for (DWORD index = 0; index < header.appCount; ++index) {
             RtssApp app{};
             const size_t offset = static_cast<size_t>(header.appOffset) +
@@ -471,7 +472,7 @@ bool testWorkspaceOverlay(HINSTANCE instance, DWORD testApplicationPid,
     RtssApp app{};
     app.pid = testApplicationPid;
     strcpy_s(app.name, "Workspace test application");
-    app.time1 = GetTickCount();
+    app.time1 = static_cast<DWORD>(GetTickCount64());
     app.time0 = app.time1 - 1000;
     app.frames = 60;
     std::memcpy(rtss.data + appOffset, &app, sizeof(app));

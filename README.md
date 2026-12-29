@@ -25,7 +25,9 @@ HideDesktop is a C++20 Win32 application for Windows 11 that creates an independ
 
 ## Download and run
 
-Download `HideDesktop.exe` from [Releases](https://github.com/iska0702/HideDesktop/releases/latest) and launch it from your primary Windows desktop. The application requires Windows 11 x64 and runs with standard user permissions. If Windows reports a missing MSVC runtime DLL, install the [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
+Download the Windows x64 ZIP from [Releases](https://github.com/iska0702/HideDesktop/releases/latest) and extract it. Keep `HideDesktop.exe` and `HideDesktopLauncher.exe` together and start `HideDesktop.exe` from your primary Windows desktop. HideDesktop requires Windows 11 x64 and administrator privileges. Approve the Windows UAC prompt when starting it from a standard desktop session. If Windows reports a missing MSVC runtime DLL, install the [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
+
+The optional **Process-Hider** shortcut requires a separate executable. To use it, place your copy at `runtime/Process-Hider.exe` relative to `HideDesktop.exe`.
 
 ## Build from source
 
@@ -47,7 +49,11 @@ cmake -S . -B build-vs2022 -G "Visual Studio 17 2022" -A x64
 cmake --build build-vs2022 --config Release
 ```
 
-The executable is produced in the corresponding build directory:
+The build produces `HideDesktop.exe` and `HideDesktopLauncher.exe` in the same Release directory. Keep both files together and start `HideDesktop.exe`.
+
+When `runtimes/Process-Hider.exe` exists at configuration time, the build copies it to `runtime/Process-Hider.exe` in the output directory. The **Process-Hider** shortcut on the secondary desktop launches the original file from the project directory when available and uses the bundled copy otherwise.
+
+Controller paths:
 
 - `build/Release/HideDesktop.exe`
 - `build-vs2022/Release/HideDesktop.exe`
@@ -135,9 +141,10 @@ Use the application interface to edit settings. The configuration is written to 
 - `RegisterHotKey` registers the switching shortcut. Windows may return `ERROR_HOTKEY_ALREADY_REGISTERED` when the same combination is registered on the secondary Desktop. HideDesktop then uses the controller registration together with a local keyboard-state check every 50 ms in the secondary workspace. A 250 ms debounce prevents repeated switching.
 - Microsoft reserves F12 for debuggers. For Ctrl + Alt + F12, HideDesktop uses `GetAsyncKeyState` in a dedicated secondary-desktop thread with a high-resolution 5 ms timer. Emergency return operates independently of the panel's message queue, subject to UIPI and Win32 Desktop API keyboard-access limitations.
 - A separate copy of the EXE monitors the controller process. If the controller crashes while the secondary Desktop is active, the recovery process calls `SwitchDesktop(Default)`. If the input Desktop is unavailable, it waits until a Desktop becomes available.
-- Applications are started with `CreateProcessW` and `STARTUPINFOW.lpDesktop = WinSta0\HideDesktop.Workspace`.
+- The launcher sets `STARTUPINFOW.lpDesktop = WinSta0\HideDesktop.Workspace` when starting applications on the secondary desktop.
 - The recovery process monitors the active Desktop and WASAPI audio sessions on all active playback devices. When the secondary workspace is hidden, it mutes associated audio sessions, saves their original mute state, and restores it on return or exit. Shared cross-process sessions, system sounds, and applications with visible windows on the primary desktop are skipped because a shared audio session cannot be controlled separately for each workspace.
-- HideDesktop uses the standard `asInvoker` user context. Standard Windows monitoring tools can see all processes.
+- HideDesktop requests administrator privileges through `requireAdministrator`. Shortcuts launch applications with ordinary permissions. If Windows requires elevation for the built-in **Process-Hider** shortcut, HideDesktop asks for confirmation before starting it as administrator on the secondary desktop. Standard Windows monitoring tools can see all processes.
+- When the controller is elevated, Windows Explorer starts `HideDesktopLauncher.exe` with the signed-in user's permissions. The helper launches applications on the selected desktop, opens a new console for console applications and returns the process handle to the controller. This requires an active Explorer session.
 - The secondary Desktop has its own background, control panel, and taskbar. The taskbar overlays the bottom of each monitor. Explorer, the native Start menu, the system tray, and certain Windows integrations belong to the primary desktop. Universal apps, single-instance applications, Windows Terminal, and applications that use launch brokers may redirect their windows to the primary desktop or fail to launch.
 - Windows restricts switching while a UAC secure desktop, lock screen, or certain service sessions are active. Elevated processes and protected windows can restrict keyboard-state access.
 - Desktop switching applies to the entire interactive session, so the secondary workspace uses all monitors together.
@@ -227,6 +234,6 @@ HideDesktop/
     ├── workspace_overlay.cpp # Read-only RTSS / Afterburner OSD integration
     ├── workspace_screenshot.h
     ├── workspace_screenshot.cpp # Monitor capture and PNG encoding
-    ├── app.manifest        # PerMonitorV2 DPI, asInvoker, common controls
+    ├── app.manifest        # PerMonitorV2 DPI, requireAdministrator, common controls
     └── app.rc              # Application resources
 ```

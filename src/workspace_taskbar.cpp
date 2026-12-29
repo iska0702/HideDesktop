@@ -36,7 +36,7 @@ std::vector<WindowEntry> monitorWindows(HMONITOR monitor) {
         if (!pid || pid == GetCurrentProcessId() || !IsWindowVisible(window) ||
             (state.monitor && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != state.monitor)) return TRUE;
         const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if (style & WS_EX_TOOLWINDOW) return TRUE;
+        if ((style & WS_EX_TOOLWINDOW) && !(style & WS_EX_APPWINDOW)) return TRUE;
         HWND owner = GetWindow(window, GW_OWNER);
         if (owner && IsWindowVisible(owner) && !(style & WS_EX_APPWINDOW)) return TRUE;
         wchar_t title[256]{};

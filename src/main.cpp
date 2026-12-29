@@ -8,6 +8,7 @@
 #include <uxtheme.h>
 #include <tlhelp32.h>
 #include "workspace_audio.h"
+#include "console_launch.h"
 #include "browser_launch.h"
 #include "workspace_taskbar.h"
 #include "workspace_overlay.h"
@@ -85,6 +86,7 @@ std::atomic_uint shortcutRevision{};
 std::atomic<ULONGLONG> lastSwitch{};
 std::mutex stateMutex, processMutex, keyboardMutex;
 std::mutex audioEventMutex;
+std::mutex recoveryMutex;
 std::condition_variable changed;
 bool ready{}, pending{}, updated{};
 DWORD startupError{};
@@ -96,6 +98,7 @@ struct LaunchRecord {
     std::filesystem::path executable;
     std::wstring command;
     bool onPrimary;
+    std::filesystem::path directory;
 };
 std::vector<LaunchRecord> launchRecords;
 std::filesystem::path configPath;
@@ -119,6 +122,17 @@ void alert(HWND owner, const wchar_t* text, DWORD code = 0) {
             log << utf8.c_str() << '\n';
         }
     } else MessageBoxW(owner, message.c_str(), L"HideDesktop", MB_ICONWARNING);
+}
+void alertLaunchFailure(HWND owner, const std::filesystem::path& executable, DWORD error) {
+    if (error == ERROR_ELEVATION_REQUIRED) {
+        const std::wstring message = L"Windows требует прав администратора для запуска «" +
+            executable.filename().wstring() + L"».\n\n"
+            L"HideDesktop запускает приложения с обычными правами. "
+            L"Запуск отменён. Код ошибки Windows 740.";
+        alert(owner, message.c_str());
+        return;
+    }
+    alert(owner, L"Не удалось запустить приложение.", error);
 }
 std::wstring nameOf(HDESK desktop) {
     DWORD bytes = 0;
@@ -332,6 +346,7 @@ int recover(DWORD pid, const wchar_t* eventName) {
     return 0;
 }
 bool ensureRecovery(HWND owner) {
+    std::unique_lock recoveryLock(recoveryMutex);
     if (recoveryProcess && WaitForSingleObject(recoveryProcess, 0) == WAIT_TIMEOUT) return true;
     if (recoveryProcess) { CloseHandle(recoveryProcess); recoveryProcess = nullptr; }
     {
@@ -341,7 +356,12 @@ bool ensureRecovery(HWND owner) {
     }
     const auto eventName = L"Local\\HideDesktop.Recovery." + std::to_wstring(GetCurrentProcessId());
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
-    if (!event) { alert(owner, L"Recovery event could not be created.", GetLastError()); return false; }
+    if (!event) {
+        const DWORD error = GetLastError();
+        recoveryLock.unlock();
+        alert(owner, L"Recovery event could not be created.", error);
+        return false;
+    }
     ResetEvent(event);
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
@@ -356,6 +376,7 @@ bool ensureRecovery(HWND owner) {
     bool ok = created && WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 &&
         WaitForSingleObject(recoveryProcess, 0) == WAIT_TIMEOUT;
     CloseHandle(event);
+    recoveryLock.unlock();
     if (!ok) alert(owner, L"Recovery process is unavailable. Switching has been disabled.");
     return ok;
 }
@@ -618,6 +639,14 @@ std::vector<ApplicationWindow> instanceWindows(HDESK desktop,
     }
     return windows;
 }
+DWORD startUserProcess(const std::filesystem::path& executable, std::wstring& command,
+        const std::wstring& directory, DWORD flags, STARTUPINFOW& startup, PROCESS_INFORMATION& process) {
+    // Chromium needs a normal user token to create its own sandboxed child processes.
+    if (!ordinaryProcess(GetCurrentProcess()))
+        return launchViaExplorer(executable.c_str(), command, directory, startup.lpDesktop, process);
+    return CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+        flags, nullptr, directory.c_str(), &startup, &process) ? ERROR_SUCCESS : GetLastError();
+}
 bool closeApplicationInstance(HDESK source, const wchar_t* sourceName,
         const std::filesystem::path& executable, DWORD onlyPid = 0, DWORD helperPid = 0) {
     ClosingApplications apps;
@@ -650,9 +679,8 @@ bool closeApplicationInstance(HDESK source, const wchar_t* sourceName,
         STARTUPINFOW si{sizeof(si)};
         si.lpDesktop = target.data();
         PROCESS_INFORMATION request{};
-        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                0, nullptr, directory.c_str(), &si, &request)) return false;
-        CloseHandle(request.hThread);
+        if (startUserProcess(executable, command, directory, 0, si, request) != ERROR_SUCCESS) return false;
+        if (request.hThread) CloseHandle(request.hThread);
         CloseHandle(request.hProcess);
     } else {
         for (const auto& window : windows) {
@@ -684,15 +712,24 @@ struct LaunchAttempt {
     DWORD error = 0;
 };
 LaunchAttempt startOnWorkspace(const std::filesystem::path& executable, std::wstring command,
-        std::wstring target, const std::filesystem::path& workingDirectory = {}) {
+        std::wstring target, const std::filesystem::path& workingDirectory = {},
+        HWND runtimeOwner = nullptr) {
     const auto directory = (workingDirectory.empty() ? executable.parent_path() : workingDirectory).wstring();
     STARTUPINFOW si{sizeof(si)};
     si.lpDesktop = target.data();
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-            CREATE_NEW_CONSOLE, nullptr, directory.c_str(), &si, &pi))
-        return {nullptr, 0, GetLastError()};
-    CloseHandle(pi.hThread);
+    DWORD error = startUserProcess(executable, command, directory, CREATE_NEW_CONSOLE, si, pi);
+    if (error == ERROR_ELEVATION_REQUIRED && runtimeOwner && !ordinaryProcess(GetCurrentProcess())) {
+        const auto prompt = L"Запустить с правами администратора на втором рабочем столе?\n\n" +
+            executable.wstring();
+        if (MessageBoxW(runtimeOwner, prompt.c_str(), L"HideDesktop",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return {nullptr, 0, ERROR_CANCELLED};
+        error = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_NEW_CONSOLE, nullptr, directory.c_str(), &si, &pi) ? ERROR_SUCCESS : GetLastError();
+    }
+    if (error != ERROR_SUCCESS) return {nullptr, 0, error};
+    if (pi.hThread) CloseHandle(pi.hThread);
     return {pi.hProcess, pi.dwProcessId, 0};
 }
 void pruneLaunchRecords() {
@@ -703,17 +740,17 @@ void pruneLaunchRecords() {
     });
 }
 void rememberLaunch(const LaunchAttempt& attempt, const std::filesystem::path& executable,
-        const std::wstring& command, bool onPrimary) {
+        const std::wstring& command, bool onPrimary, const std::filesystem::path& directory) {
     HANDLE copy = nullptr;
     if (!attempt.process || !DuplicateHandle(GetCurrentProcess(), attempt.process,
             GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
     std::lock_guard lock(processMutex);
     pruneLaunchRecords();
-    launchRecords.push_back({copy, attempt.pid, executable, command, onPrimary});
+    launchRecords.push_back({copy, attempt.pid, executable, command, onPrimary, directory});
 }
 void trackWorkspaceLaunch(const LaunchAttempt& attempt, const std::filesystem::path& executable,
-        const std::wstring& command) {
-    rememberLaunch(attempt, executable, command, false);
+        const std::wstring& command, const std::filesystem::path& directory = {}) {
+    rememberLaunch(attempt, executable, command, false, directory);
     std::lock_guard lock(processMutex);
     processes.push_back(attempt.process);
 }
@@ -733,6 +770,7 @@ struct MovePlan {
     DWORD pid;
     std::filesystem::path executable;
     std::wstring command;
+    std::filesystem::path directory;
 };
 std::optional<MovePlan> selectedApplication(DWORD selectedPid) {
     HANDLE selected = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, selectedPid);
@@ -763,11 +801,11 @@ std::optional<MovePlan> selectedApplication(DWORD selectedPid) {
             pruneLaunchRecords();
             for (const auto& record : launchRecords) {
                 if (!record.onPrimary && record.pid == pid)
-                    return MovePlan{record.pid, record.executable, record.command};
+                    return MovePlan{record.pid, record.executable, record.command, record.directory};
             }
         }
         if (selectedSteamHelper && isSteamClient(image))
-            return MovePlan{pid, image, L"\"" + image.wstring() + L"\""};
+            return MovePlan{pid, image, L"\"" + image.wstring() + L"\"", {}};
         const auto parent = parents.find(pid);
         if (parent == parents.end() || parent->second == pid) break;
         if (pid != selectedPid) childTime = created;
@@ -780,7 +818,7 @@ std::optional<MovePlan> selectedApplication(DWORD selectedPid) {
     const auto profileRoot = configPath.empty() ? std::filesystem::path{} :
         configPath.parent_path() / L"BrowserProfiles";
     if (!workspaceLaunchCommand(selectedImage, profileRoot, command, error)) return {};
-    return MovePlan{selectedPid, selectedImage, command};
+    return MovePlan{selectedPid, selectedImage, command, {}};
 }
 bool moveToPrimary(Panel& panel, HWND window, DWORD pid, bool interactive = true) {
     if (!panel.alternate || !running || stopping || busy.exchange(true)) return false;
@@ -816,18 +854,18 @@ bool moveToPrimary(Panel& panel, HWND window, DWORD pid, bool interactive = true
     std::wstring command = plan->command;
     if (command.find(L" --user-data-dir=") != std::wstring::npos)
         command += L" --restore-last-session";
-    LaunchAttempt moved = startOnWorkspace(plan->executable, command, L"WinSta0\\" + primaryName);
+    LaunchAttempt moved = startOnWorkspace(plan->executable, command, L"WinSta0\\" + primaryName, plan->directory);
     if (!moved.process) {
         // The source has already closed; try to reopen it on its original
         // desktop so the user still has access to the application.
-        const LaunchAttempt restored = startOnWorkspace(plan->executable, plan->command, qualifiedName);
-        if (restored.process) trackWorkspaceLaunch(restored, plan->executable, plan->command);
+        const LaunchAttempt restored = startOnWorkspace(plan->executable, plan->command, qualifiedName, plan->directory);
+        if (restored.process) trackWorkspaceLaunch(restored, plan->executable, plan->command, plan->directory);
         alert(panel.window, restored.process
             ? L"Перенос не удался. Приложение повторно запущено во втором пространстве."
             : L"Не удалось запустить приложение после переноса.", moved.error);
         return false;
     }
-    rememberLaunch(moved, plan->executable, plan->command, true);
+    rememberLaunch(moved, plan->executable, plan->command, true, plan->directory);
     CloseHandle(moved.process);
     if (interactive) switchTo(primary, panel.window);
     return true;
@@ -841,6 +879,8 @@ bool steamBlockedOnPrimary(const std::filesystem::path& executable) {
         executableWindows(workspace, executable, false).empty();
 }
 bool launchDidNotOpenWorkspace(const std::filesystem::path& executable, const LaunchAttempt& attempt) {
+    // Closing an existing instance cannot satisfy a Windows elevation request.
+    if (attempt.error == ERROR_ELEVATION_REQUIRED) return false;
     if (!attempt.process) return true;
     const ULONGLONG deadline = GetTickCount64() + 4000;
     do {
@@ -857,7 +897,8 @@ bool launchDidNotOpenWorkspace(const std::filesystem::path& executable, const La
     return false;
 }
 void launch(Panel& panel, const std::filesystem::path& selectedPath = {},
-        const std::wstring& arguments = {}, const std::filesystem::path& directory = {}) {
+        const std::wstring& arguments = {}, const std::filesystem::path& directory = {},
+        HWND runtimeOwner = nullptr) {
     if (!running || stopping || busy.exchange(true)) return;
     struct BusyGuard {
         ~BusyGuard() { busy = false; }
@@ -903,7 +944,7 @@ void launch(Panel& panel, const std::filesystem::path& selectedPath = {},
     // Steam is a known single-instance application, including when its
     // windows are hidden in the tray. Ask before starting another client.
     LaunchAttempt attempt = blockedSteam || blockedMovedBrowser ?
-        LaunchAttempt{} : startOnWorkspace(path, command, target, directory);
+        LaunchAttempt{} : startOnWorkspace(path, command, target, directory, runtimeOwner);
     bool retry = false;
     if (openOnPrimary && launchDidNotOpenWorkspace(path, attempt)) {
         if (attempt.process) { CloseHandle(attempt.process); attempt = {}; }
@@ -927,11 +968,12 @@ void launch(Panel& panel, const std::filesystem::path& selectedPath = {},
             }
         }
         retry = true;
-        attempt = startOnWorkspace(path, command, target, directory);
+        attempt = startOnWorkspace(path, command, target, directory, runtimeOwner);
     }
     if (!attempt.process) {
         if (retry && panel.alternate) switchTo(workspace, panel.window);
-        alert(panel.window, L"Не удалось запустить приложение.", attempt.error);
+        if (attempt.error == ERROR_CANCELLED) return;
+        alertLaunchFailure(panel.window, path, attempt.error);
         return;
     }
     if (retry && launchDidNotOpenWorkspace(path, attempt)) {
@@ -940,7 +982,7 @@ void launch(Panel& panel, const std::filesystem::path& selectedPath = {},
         alert(panel.window, L"После повторного запуска окно приложения не появилось.");
         return;
     }
-    trackWorkspaceLaunch(attempt, path, command);
+    trackWorkspaceLaunch(attempt, path, command, directory);
     if ((!panel.alternate || retry) && ensureRecovery(panel.window)) switchTo(workspace, panel.window);
 }
 
@@ -1095,6 +1137,21 @@ bool testShortcut(const std::filesystem::path& executable) {
 std::filesystem::path shortcutFolder() {
     return configPath.empty() ? std::filesystem::path{} : configPath.parent_path() / L"Shortcuts";
 }
+constexpr int runtimeItem = 1;
+constexpr wchar_t runtimeLabel[] = L"Process-Hider";
+constexpr int firstImportedItem = runtimeItem + 1;
+std::filesystem::path runtimeExecutable() {
+#ifdef HIDEDESKTOP_RUNTIME_PATH
+    const std::filesystem::path source = HIDEDESKTOP_RUNTIME_PATH;
+    std::error_code error;
+    if (std::filesystem::is_regular_file(source, error)) return source;
+#endif
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) return {};
+    path.resize(length);
+    return std::filesystem::path(path).parent_path() / L"runtime" / L"Process-Hider.exe";
+}
 void refreshShortcuts(Panel& panel) {
     const HWND saved = panel.alternate ? nullptr : GetDlgItem(panel.window, SavedShortcuts);
     if (!panel.shortcutList && !saved) return;
@@ -1141,10 +1198,17 @@ void refreshShortcuts(Panel& panel) {
         ListView_InsertItem(panel.shortcutList, &item);
     };
     insert(L"Добавить ярлык", icon);
+    const auto runtime = runtimeExecutable();
+    SHFILEINFOW runtimeInfo{};
+    if (!runtime.empty())
+        SHGetFileInfoW(runtime.c_str(), 0, &runtimeInfo, sizeof(runtimeInfo), SHGFI_ICON | SHGFI_LARGEICON);
+    insert(runtimeLabel, runtimeInfo.hIcon);
+    if (runtimeInfo.hIcon) DestroyIcon(runtimeInfo.hIcon);
     for (const auto& path : panel.shortcuts) {
         SHFILEINFOW info{};
         SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON);
-        insert(path.stem().wstring(), info.hIcon);
+        const auto name = path.stem().wstring();
+        insert(_wcsicmp(name.c_str(), runtimeLabel) == 0 ? name + L" (пользовательский)" : name, info.hIcon);
         if (info.hIcon) DestroyIcon(info.hIcon);
     }
 }
@@ -1232,8 +1296,18 @@ void saveShortcutFromField(Panel& panel) {
 }
 void openShortcut(Panel& panel, HWND owner, int item) {
     if (item == 0) { addShortcut(panel, owner); return; }
-    if (item < 1 || static_cast<size_t>(item) > panel.shortcuts.size()) return;
-    const auto target = readShortcut(panel.shortcuts[item - 1]);
+    if (item == runtimeItem) {
+        const auto path = runtimeExecutable();
+        std::error_code error;
+        if (path.empty() || !std::filesystem::is_regular_file(path, error)) {
+            alert(owner, L"Файл Process-Hider.exe не найден в папке runtimes проекта или в папке runtime рядом с HideDesktop.exe.");
+            return;
+        }
+        launch(panel, path, {}, {}, owner);
+        return;
+    }
+    if (item < firstImportedItem || static_cast<size_t>(item - firstImportedItem) >= panel.shortcuts.size()) return;
+    const auto target = readShortcut(panel.shortcuts[item - firstImportedItem]);
     if (!target) { alert(owner, L"Не удалось прочитать ярлык приложения."); return; }
     launch(panel, target->executable, target->arguments, target->directory);
 }
@@ -1253,9 +1327,11 @@ void removeShortcut(Panel& panel, HWND owner, size_t index) {
 void shortcutMenu(Panel& panel, HWND owner, int item) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Добавить ярлык с основного стола");
-    if (item > 0 && static_cast<size_t>(item) <= panel.shortcuts.size()) {
+    const bool imported = item >= firstImportedItem &&
+        static_cast<size_t>(item - firstImportedItem) < panel.shortcuts.size();
+    if (item == runtimeItem || imported) {
         AppendMenuW(menu, MF_STRING, 2, L"Запустить");
-        AppendMenuW(menu, MF_STRING, 3, L"Удалить ярлык");
+        if (imported) AppendMenuW(menu, MF_STRING, 3, L"Удалить ярлык");
     }
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -1263,7 +1339,7 @@ void shortcutMenu(Panel& panel, HWND owner, int item) {
     DestroyMenu(menu);
     if (action == 1) addShortcut(panel, owner);
     else if (action == 2) openShortcut(panel, owner, item);
-    else if (action == 3) removeShortcut(panel, owner, static_cast<size_t>(item - 1));
+    else if (action == 3 && imported) removeShortcut(panel, owner, static_cast<size_t>(item - firstImportedItem));
 }
 BOOL CALLBACK monitorProc(HMONITOR, HDC, LPRECT rect, LPARAM data) {
     auto& panel = *reinterpret_cast<Panel*>(data);
@@ -1402,8 +1478,10 @@ void tick(Panel& panel) {
         if (worker.joinable()) worker.join();
         CloseDesktop(workspace);
         workspace = nullptr;
-    } else if (running && recoveryProcess &&
-        WaitForSingleObject(recoveryProcess, 0) == WAIT_OBJECT_0) returning();
+    } else if (running) {
+        std::unique_lock lock(recoveryMutex, std::try_to_lock);
+        if (lock && recoveryProcess && WaitForSingleObject(recoveryProcess, 0) == WAIT_OBJECT_0) returning();
+    }
     if (!panel.alternate && settingsEvent && WaitForSingleObject(settingsEvent, 0) == WAIT_OBJECT_0) {
         returning();
         ShowWindow(panel.window, SW_RESTORE);
@@ -1961,7 +2039,8 @@ int testBrowserIsolation(const std::filesystem::path& executable) {
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    PROCESS_INFORMATION children[2]{};
+    std::vector<PROCESS_INFORMATION> children;
+    children.reserve(2);
     auto jobWindows = [&](HDESK desktop) {
         auto windows = applicationWindows(desktop);
         std::erase_if(windows, [&](const ApplicationWindow& window) {
@@ -1993,10 +2072,11 @@ int testBrowserIsolation(const std::filesystem::path& executable) {
         const std::wstring directory = executable.parent_path().wstring();
         STARTUPINFOW si{sizeof(si)};
         si.lpDesktop = target.data();
-        auto& child = children[index];
+        PROCESS_INFORMATION child{};
         passed = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
             CREATE_SUSPENDED, nullptr, directory.c_str(), &si, &child) != FALSE;
         if (!passed) break;
+        children.push_back(child);
         if (!AssignProcessToJobObject(job, child.hProcess)) {
             // This is a suspended, test-only process with a new empty profile.
             TerminateProcess(child.hProcess, ERROR_CANCELLED);
@@ -2213,6 +2293,13 @@ int testShortcutUi(HINSTANCE module, const std::filesystem::path& root, bool imp
     configPath = root / L"config.json";
     desktopName = L"HideDesktop.ShortcutUiTest";
     qualifiedName = L"WinSta0\\HideDesktop.ShortcutUiTest";
+    std::error_code storageError;
+    if (importing && !std::filesystem::create_directory(shortcutFolder(), storageError)) return 2;
+    const auto probe = readShortcut((importing ? root : shortcutFolder()) / L"Probe.lnk");
+    std::wstring executablePath(32768, L'\0');
+    executablePath.resize(GetModuleFileNameW(nullptr, executablePath.data(), static_cast<DWORD>(executablePath.size())));
+    if (!probe || _wcsicmp(probe->executable.c_str(), executablePath.c_str()) ||
+        probe->arguments != L"--probe-desktop HideDesktop.ShortcutUiTest") return 2;
     std::ofstream log(root / (importing ? L"import.log" : L"restart.log"));
     primary = CreateDesktopW(L"HideDesktop.ShortcutUiTest.Primary", nullptr, nullptr, 0, desktopAccess, nullptr);
     workspace = CreateDesktopW(desktopName, nullptr, nullptr, 0, desktopAccess, nullptr);
@@ -2245,9 +2332,9 @@ int testShortcutUi(HINSTANCE module, const std::filesystem::path& root, bool imp
             const HWND window = makePanel(settings);
             stored = window != nullptr;
             if (stored) {
-                wchar_t system[32768]{};
-                GetSystemDirectoryW(system, static_cast<UINT>(std::size(system)));
-                const auto executable = std::filesystem::path(system) / L"charmap.exe";
+                std::vector<wchar_t> system(32768);
+                GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+                const auto executable = std::filesystem::path(system.data()) / L"charmap.exe";
                 SetDlgItemTextW(window, ShortcutPath, executable.c_str());
                 SendMessageW(window, WM_COMMAND, SaveShortcut, 0);
                 const auto generated = readShortcut(shortcutFolder() / L"charmap.lnk");
@@ -2255,12 +2342,16 @@ int testShortcutUi(HINSTANCE module, const std::filesystem::path& root, bool imp
                 log << "EXE added from main settings: " << exeAdded << "\n";
                 std::error_code error;
                 refreshShortcuts(panel);
-                SendDlgItemMessageW(window, SavedShortcuts, CB_SETCURSEL, 0, 0);
-                SendMessageW(window, WM_COMMAND, DeleteShortcut, 0);
+                const auto item = SendDlgItemMessageW(window, SavedShortcuts, CB_FINDSTRINGEXACT,
+                    static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(L"charmap"));
+                if (exeAdded && item != CB_ERR && SendDlgItemMessageW(window, SavedShortcuts,
+                        CB_SETCURSEL, item, 0) == item) {
+                    SendMessageW(window, WM_COMMAND, DeleteShortcut, 0);
+                }
                 const bool deletionChanged = panel.shortcutRevision != shortcutRevision.load();
                 refreshShortcuts(panel);
                 const bool removed = deletionChanged && panel.shortcuts.empty() &&
-                    ListView_GetItemCount(panel.shortcutList) == 1 &&
+                    ListView_GetItemCount(panel.shortcutList) == firstImportedItem &&
                     !std::filesystem::exists(shortcutFolder() / L"charmap.lnk", error);
                 log << "Deleted shortcut removed from storage and workspace: " << removed << "\n";
                 SetDlgItemTextW(window, ShortcutPath, (root / L"Probe.lnk").c_str());
@@ -2272,13 +2363,17 @@ int testShortcutUi(HINSTANCE module, const std::filesystem::path& root, bool imp
                 DestroyWindow(window);
             }
         }
-        const bool loaded = stored && panel.shortcuts.size() == 1 &&
-            ListView_GetItemCount(panel.shortcutList) == 2;
+        wchar_t label[64]{};
+        if (panel.shortcutList) ListView_GetItemText(panel.shortcutList, runtimeItem, 0, label, ARRAYSIZE(label));
+        const bool fixedItem = wcscmp(label, L"Process-Hider") == 0;
+        log << "Permanent shortcut Process-Hider: " << fixedItem << "\n";
+        const bool loaded = stored && fixedItem && panel.shortcuts.size() == 1 && panel.shortcuts.front().filename() == L"Probe.lnk" &&
+            ListView_GetItemCount(panel.shortcutList) == firstImportedItem + 1;
         log << "Shortcut present in list: " << loaded << "\n";
         bool launched = false;
         bool singleClickIdle = false;
         RECT bounds{};
-        if (loaded && ListView_GetItemRect(panel.shortcutList, 1, &bounds, LVIR_ICON)) {
+        if (loaded && ListView_GetItemRect(panel.shortcutList, firstImportedItem, &bounds, LVIR_ICON)) {
             const LPARAM point = MAKELPARAM((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
             auto pump = [] {
                 MSG msg{};
@@ -2355,9 +2450,10 @@ int testWorkspaceUi(HINSTANCE module) {
         const bool shortcutPassed = testShortcut(executable);
         log << "Shortcut target, arguments and directory restored: " << shortcutPassed << "\n";
         const std::wstring command = L"\"" + path + L"\" --single-instance-probe Local\\HideDesktop.UiTest." + suffix;
-        const LaunchAttempt app = startOnWorkspace(executable, command, qualified);
+        const auto workingDirectory = std::filesystem::temp_directory_path();
+        const LaunchAttempt app = startOnWorkspace(executable, command, qualified, workingDirectory);
         if (!app.process) return;
-        trackWorkspaceLaunch(app, executable, command);
+        trackWorkspaceLaunch(app, executable, command, workingDirectory);
         auto pump = [] {
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -2478,8 +2574,6 @@ int testWorkspaceUi(HINSTANCE module) {
                             pump(); Sleep(50);
                         }
                         if (secondWindow) {
-                            SetForegroundWindow(appWindow);
-                            panel.taskbars->rememberForeground();
                             const auto waitForeground = [&](HWND expected) {
                                 for (int i = 0; i < 20; ++i) {
                                     if (GetForegroundWindow() == expected) return true;
@@ -2487,23 +2581,31 @@ int testWorkspaceUi(HINSTANCE module) {
                                 }
                                 return false;
                             };
-                            log << "Foreground before cycling: " << (GetForegroundWindow() == appWindow) << "\n";
+                            SetForegroundWindow(appWindow);
+                            waitForeground(appWindow);
+                            const HWND initial = GetForegroundWindow();
+                            const HWND next = initial == appWindow ? secondWindow : appWindow;
+                            const bool readyToCycle = initial == appWindow || initial == secondWindow;
                             const bool forwardRequested = panel.taskbars->cycleWindow(false) &&
                                 panel.taskbars->switcherVisible() && panel.taskbars->cycleWindowCount() == 2 &&
-                                GetForegroundWindow() == appWindow;
-                            const bool switched = panel.taskbars->endWindowCycle() && waitForeground(secondWindow);
+                                GetForegroundWindow() == initial;
+                            const bool switched = panel.taskbars->endWindowCycle() && waitForeground(next);
                             const bool reverseRequested = panel.taskbars->cycleWindow(true) &&
-                                panel.taskbars->switcherVisible() && GetForegroundWindow() == secondWindow;
-                            const bool reversed = panel.taskbars->endWindowCycle() && waitForeground(appWindow);
+                                panel.taskbars->switcherVisible() && GetForegroundWindow() == next;
+                            const bool reversed = panel.taskbars->endWindowCycle() && waitForeground(initial);
                             log << "Cycle requests accepted: " << forwardRequested << ", " << reverseRequested << "\n";
                             log << "Cycle forward: " << switched << "\nCycle backward: " << reversed << "\n";
-                            windowCyclePassed = forwardRequested && reverseRequested && switched && reversed;
+                            windowCyclePassed = readyToCycle && forwardRequested && reverseRequested && switched && reversed;
+                            if (initial != appWindow && panel.taskbars->cycleWindow(false)) {
+                                panel.taskbars->endWindowCycle();
+                                waitForeground(appWindow);
+                            }
                             panel.taskbars->rememberForeground();
                             if (SwitchDesktop(original) && SwitchDesktop(workspace)) {
                                 SetForegroundWindow(secondWindow);
                                 panel.taskbars->restoreForeground();
                                 RECT bounds{};
-                                foregroundRestored = GetForegroundWindow() == appWindow && GetWindowRect(appWindow, &bounds) &&
+                                foregroundRestored = waitForeground(appWindow) && GetWindowRect(appWindow, &bounds) &&
                                     EqualRect(&bounds, &monitor.rcMonitor);
                             }
                             WNDCLASSW testPanelClass{};
@@ -2566,6 +2668,9 @@ int testWorkspaceUi(HINSTANCE module) {
         });
         listed = findListedWindow() || listed;
         log << "Test application listed: " << listed << "\n";
+        const auto plan = selectedApplication(app.pid);
+        const bool directoryPreserved = plan && plan->directory == workingDirectory;
+        log << "Working directory retained for transfer: " << directoryPreserved << "\n";
         const bool moveRequested = listed && panel.taskbars->requestMove(appWindow);
         bool targetWindow = false;
         if (moveRequested && moved) {
@@ -2592,7 +2697,7 @@ int testWorkspaceUi(HINSTANCE module) {
         log << "Window cycling in both directions: " << windowCyclePassed << "\n"
             << "Fullscreen foreground and bounds restored: " << foregroundRestored << "\n"
             << "Control panel included and selectable with no open apps: " << panelOnlyCycle << "\n";
-        passed = shortcutPassed && monitorCount && bars == monitorCount && listed && overlay && moved &&
+        passed = directoryPreserved && shortcutPassed && monitorCount && bars == monitorCount && listed && overlay && moved &&
             sourceClosed && targetWindow && (!visualTestRun ||
                 (fullscreenHidden && fullscreenRestored && screenshotSaved && screenshotShortcut &&
                     languageShown && languageOverlayHidden && windowCyclePassed && foregroundRestored && panelOnlyCycle));
@@ -2624,7 +2729,7 @@ int testWorkspaceUi(HINSTANCE module) {
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(_In_ HINSTANCE module, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
     int argc = 0;
     LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (args && argc == 4 && wcscmp(args[1], L"--shortcut-ui-test") == 0) {
